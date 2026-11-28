@@ -1,0 +1,781 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, ref } from "vue";
+import { useI18n } from "vue-i18n";
+import { ChevronDown, ChevronRight, Code2, Plus, RotateCcw, Trash2, Undo2 } from "@lucide/vue";
+import { Button } from "@/components/ui/button";
+import CustomContextMenu, { type ContextMenuItem } from "@/components/ui/CustomContextMenu.vue";
+import { useTestSheetStore } from "@/stores/testSheetStore";
+import { parseDataGridClipboard } from "@/lib/dataGrid/dataGridClipboard";
+import { copyToClipboard } from "@/lib/common/clipboard";
+import { displayCellValue, type CellValue } from "@/lib/dataGrid/cellValue";
+import { sectionChangeCounts } from "@/lib/testSheet/testSheetImport";
+import { expandMatrixForRange, isCellInVisualRange, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle, serializeVisualRangeToTsv, testSheetCellStyleToCss, type NormalizedVisualRange } from "@/lib/testSheet/testSheetSelection";
+import { useToast } from "@/composables/useToast";
+import type { TestSheetSection, TestSheetVisualRange } from "@/types/testSheet";
+
+const props = defineProps<{
+  sessionId: string;
+  section: TestSheetSection;
+}>();
+
+const { t } = useI18n();
+const { toast } = useToast();
+const testSheetStore = useTestSheetStore();
+
+const showSql = ref(false);
+const editingCell = ref<{ visRow: number; colIndex: number } | null>(null);
+const editText = ref("");
+const editorInputRef = ref<HTMLInputElement | null>(null);
+const containerRef = ref<HTMLElement | null>(null);
+
+const isDraggingSelection = ref(false);
+const isDraggingFill = ref(false);
+const fillSourceRange = ref<TestSheetVisualRange | null>(null);
+const fillPreviewRange = ref<TestSheetVisualRange | null>(null);
+
+const contextMenuOpen = ref(false);
+const contextMenuPos = ref({ x: 0, y: 0 });
+const contextTarget = ref<{ visRow: number; visCol: number; colIndex: number } | null>(null);
+
+const counts = computed(() => sectionChangeCounts(props.section));
+const deletedSet = computed(() => new Set(props.section.deletedRows));
+const hiddenSet = computed(() => new Set(props.section.hiddenColumnIndexes));
+
+const visibleColumns = computed(() =>
+  props.section.columns
+    .map((name, index) => ({
+      name,
+      index,
+      type: props.section.columnTypes[index] ?? "",
+    }))
+    .filter((col) => !hiddenSet.value.has(col.index)),
+);
+
+const visibleColIndexes = computed(() => visibleColumns.value.map((col) => col.index));
+const totalVisualRows = computed(() => props.section.workingRows.length + props.section.newRows.length);
+
+const currentSelection = computed(() => testSheetStore.getSelectionForSection(props.sessionId, props.section.id));
+
+const normalizedSelection = computed<NormalizedVisualRange | null>(() => {
+  const sel = currentSelection.value;
+  return sel ? normalizeVisualRange(sel) : null;
+});
+
+const normalizedFillPreview = computed<NormalizedVisualRange | null>(() => {
+  if (!isDraggingFill.value || !fillPreviewRange.value) return null;
+  return normalizeVisualRange(fillPreviewRange.value);
+});
+
+const editabilityHint = computed(() => {
+  if (props.section.editability.editable) return t("testSheet.editable");
+  switch (props.section.editability.reason) {
+    case "no-primary-key":
+      return t("testSheet.readonlyNoPk");
+    case "primary-key-not-returned":
+      return t("testSheet.readonlyPkMissing");
+    case "complex-source":
+    case "aggregation":
+    case "cte":
+    case "set-operation":
+      return t("testSheet.readonlyComplexSql");
+    case "error":
+      return t("testSheet.readonlyError");
+    default:
+      return t("testSheet.readonly");
+  }
+});
+
+function isLightHexColor(hex: string | undefined): boolean {
+  if (!hex || !hex.startsWith("#")) return false;
+  const raw = hex.slice(1);
+  if (raw.length !== 6) return false;
+  const r = Number.parseInt(raw.slice(0, 2), 16);
+  const g = Number.parseInt(raw.slice(2, 4), 16);
+  const b = Number.parseInt(raw.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return false;
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance > 0.6;
+}
+
+function getColumnWidthStyle(colIndex: number) {
+  const width = props.section.columnWidths?.[colIndex];
+  if (!width) return undefined;
+  return { width: `${width}px`, minWidth: `${width}px`, maxWidth: `${width}px` };
+}
+
+function getCellInlineCss(visRow: number, colIndex: number) {
+  const style = readSectionVisualCellStyle(props.section, visRow, colIndex);
+  if (!style) return undefined;
+  const css = testSheetCellStyleToCss(style);
+  if (style.backgroundColor && !style.textColor && isLightHexColor(style.backgroundColor)) {
+    css.color = "#111827";
+  }
+  return css;
+}
+
+function formatCellDisplay(value: CellValue): string {
+  if (value === null || value === undefined) return "NULL";
+  if (typeof value === "object") return JSON.stringify(value);
+  return displayCellValue(value);
+}
+
+function toEditorString(value: CellValue): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function parseEditorInput(raw: string, originalValue: CellValue): CellValue {
+  if (raw === "" && originalValue === null) return null;
+  if (typeof originalValue === "number" && raw !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && String(parsed) === raw.trim()) return parsed;
+  }
+  if (typeof originalValue === "boolean") {
+    const lower = raw.trim().toLowerCase();
+    if (lower === "true") return true;
+    if (lower === "false") return false;
+  }
+  return raw;
+}
+
+function existingCellValue(rowIndex: number, colIndex: number): CellValue {
+  const dirty = props.section.dirtyRows[rowIndex];
+  if (dirty && Object.prototype.hasOwnProperty.call(dirty, colIndex)) {
+    return dirty[colIndex] ?? null;
+  }
+  return props.section.workingRows[rowIndex]?.[colIndex] ?? null;
+}
+
+function isCellDirty(rowIndex: number, colIndex: number): boolean {
+  const dirty = props.section.dirtyRows[rowIndex];
+  return Boolean(dirty && Object.prototype.hasOwnProperty.call(dirty, colIndex));
+}
+
+function isFocusCell(visRow: number, visCol: number): boolean {
+  const sel = currentSelection.value;
+  return Boolean(sel && sel.focus.visRow === visRow && sel.focus.visCol === visCol);
+}
+
+function isSelectedCell(visRow: number, visCol: number): boolean {
+  return isCellInVisualRange(normalizedSelection.value, visRow, visCol);
+}
+
+function isFillHandleCell(visRow: number, visCol: number): boolean {
+  const norm = normalizedSelection.value;
+  if (!norm || editingCell.value || !props.section.editability.editable) return false;
+  return norm.maxRow === visRow && norm.maxCol === visCol;
+}
+
+function isCellEditing(visRow: number, colIndex: number): boolean {
+  return editingCell.value?.visRow === visRow && editingCell.value.colIndex === colIndex;
+}
+
+function setRange(anchorRow: number, anchorCol: number, focusRow: number, focusCol: number) {
+  if (totalVisualRows.value === 0 || visibleColumns.value.length === 0) return;
+  const maxR = totalVisualRows.value - 1;
+  const maxC = visibleColumns.value.length - 1;
+  testSheetStore.setActiveSelection({
+    sessionId: props.sessionId,
+    sectionId: props.section.id,
+    anchor: {
+      visRow: Math.max(0, Math.min(maxR, anchorRow)),
+      visCol: Math.max(0, Math.min(maxC, anchorCol)),
+    },
+    focus: {
+      visRow: Math.max(0, Math.min(maxR, focusRow)),
+      visCol: Math.max(0, Math.min(maxC, focusCol)),
+    },
+  });
+}
+
+function handleCellPointerDown(event: PointerEvent, visRow: number, visCol: number) {
+  if (event.button !== 0) return;
+  const col = visibleColumns.value[visCol];
+  if (!col) return;
+  if (editingCell.value && (editingCell.value.visRow !== visRow || editingCell.value.colIndex !== col.index)) {
+    commitInlineEdit();
+  }
+  containerRef.value?.focus({ preventScroll: true });
+
+  if (event.shiftKey && currentSelection.value) {
+    setRange(currentSelection.value.anchor.visRow, currentSelection.value.anchor.visCol, visRow, visCol);
+  } else {
+    setRange(visRow, visCol, visRow, visCol);
+  }
+  isDraggingSelection.value = true;
+}
+
+function handleCellPointerEnter(visRow: number, visCol: number) {
+  if (isDraggingSelection.value && currentSelection.value) {
+    setRange(currentSelection.value.anchor.visRow, currentSelection.value.anchor.visCol, visRow, visCol);
+    return;
+  }
+  if (isDraggingFill.value && fillSourceRange.value) {
+    const src = normalizeVisualRange(fillSourceRange.value);
+    const deltaDown = visRow > src.maxRow ? visRow - src.maxRow : 0;
+    const deltaRight = visCol > src.maxCol ? visCol - src.maxCol : 0;
+    if (deltaDown >= deltaRight) {
+      fillPreviewRange.value = {
+        anchor: { visRow: src.minRow, visCol: src.minCol },
+        focus: { visRow: Math.max(src.maxRow, visRow), visCol: src.maxCol },
+      };
+    } else {
+      fillPreviewRange.value = {
+        anchor: { visRow: src.minRow, visCol: src.minCol },
+        focus: { visRow: src.maxRow, visCol: Math.max(src.maxCol, visCol) },
+      };
+    }
+  }
+}
+
+function handleGlobalPointerUp() {
+  if (isDraggingSelection.value) {
+    isDraggingSelection.value = false;
+  }
+  if (isDraggingFill.value) {
+    isDraggingFill.value = false;
+    if (fillSourceRange.value && fillPreviewRange.value) {
+      const filled = testSheetStore.fillRangeFromSource(props.sessionId, props.section.id, fillSourceRange.value, fillPreviewRange.value, visibleColIndexes.value);
+      if (filled > 0) {
+        const preview = normalizeVisualRange(fillPreviewRange.value);
+        setRange(preview.minRow, preview.minCol, preview.maxRow, preview.maxCol);
+      }
+    }
+    fillSourceRange.value = null;
+    fillPreviewRange.value = null;
+  }
+}
+
+window.addEventListener("pointerup", handleGlobalPointerUp);
+onBeforeUnmount(() => {
+  window.removeEventListener("pointerup", handleGlobalPointerUp);
+});
+
+function startFillHandleDrag(event: PointerEvent) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (!currentSelection.value || !props.section.editability.editable) return;
+  const norm = normalizeVisualRange(currentSelection.value);
+  const srcRange: TestSheetVisualRange = {
+    anchor: { visRow: norm.minRow, visCol: norm.minCol },
+    focus: { visRow: norm.maxRow, visCol: norm.maxCol },
+  };
+  fillSourceRange.value = srcRange;
+  fillPreviewRange.value = srcRange;
+  isDraggingFill.value = true;
+}
+
+function selectEntireRow(event: MouseEvent, visRow: number) {
+  if (visibleColumns.value.length === 0) return;
+  containerRef.value?.focus({ preventScroll: true });
+  const lastCol = visibleColumns.value.length - 1;
+  if (event.shiftKey && currentSelection.value) {
+    setRange(currentSelection.value.anchor.visRow, 0, visRow, lastCol);
+  } else {
+    setRange(visRow, 0, visRow, lastCol);
+  }
+}
+
+function selectEntireColumn(event: MouseEvent, visCol: number) {
+  if (totalVisualRows.value === 0) return;
+  containerRef.value?.focus({ preventScroll: true });
+  const lastRow = totalVisualRows.value - 1;
+  if (event.shiftKey && currentSelection.value) {
+    setRange(0, currentSelection.value.anchor.visCol, lastRow, visCol);
+  } else {
+    setRange(0, visCol, lastRow, visCol);
+  }
+}
+
+function selectAllCells() {
+  if (totalVisualRows.value === 0 || visibleColumns.value.length === 0) return;
+  containerRef.value?.focus({ preventScroll: true });
+  setRange(0, 0, totalVisualRows.value - 1, visibleColumns.value.length - 1);
+}
+
+function startInlineEdit(visRow: number, visCol: number, seedText?: string) {
+  if (!props.section.editability.editable) return;
+  const col = visibleColumns.value[visCol];
+  if (!col) return;
+  if (visRow < props.section.workingRows.length && deletedSet.value.has(visRow)) return;
+
+  setRange(visRow, visCol, visRow, visCol);
+  editingCell.value = { visRow, colIndex: col.index };
+  const current = readSectionVisualCell(props.section, visRow, col.index);
+  editText.value = seedText !== undefined ? seedText : toEditorString(current);
+  void nextTick(() => {
+    const el = Array.isArray(editorInputRef.value) ? editorInputRef.value[0] : editorInputRef.value;
+    if (el) {
+      el.focus();
+      if (seedText === undefined) el.select();
+    }
+  });
+}
+
+function commitInlineEdit() {
+  const target = editingCell.value;
+  if (!target) return;
+  editingCell.value = null;
+  const existingCount = props.section.workingRows.length;
+  if (target.visRow < existingCount) {
+    const orig = props.section.workingRows[target.visRow]?.[target.colIndex] ?? null;
+    testSheetStore.setCellValue(props.sessionId, props.section.id, target.visRow, target.colIndex, parseEditorInput(editText.value, orig));
+  } else {
+    const newRowIdx = target.visRow - existingCount;
+    const orig = props.section.newRows[newRowIdx]?.[target.colIndex] ?? null;
+    testSheetStore.updateNewRowCell(props.sessionId, props.section.id, newRowIdx, target.colIndex, parseEditorInput(editText.value, orig));
+  }
+}
+
+function cancelInlineEdit() {
+  editingCell.value = null;
+  containerRef.value?.focus({ preventScroll: true });
+}
+
+function moveSelection(deltaRow: number, deltaCol: number, extendRange = false) {
+  const sel = currentSelection.value;
+  if (!sel || visibleColumns.value.length === 0 || totalVisualRows.value === 0) return;
+  const nextRow = Math.max(0, Math.min(totalVisualRows.value - 1, sel.focus.visRow + deltaRow));
+  const nextCol = Math.max(0, Math.min(visibleColumns.value.length - 1, sel.focus.visCol + deltaCol));
+  if (extendRange) {
+    setRange(sel.anchor.visRow, sel.anchor.visCol, nextRow, nextCol);
+  } else {
+    setRange(nextRow, nextCol, nextRow, nextCol);
+  }
+}
+
+function copySelectionToClipboard() {
+  const norm = normalizedSelection.value;
+  if (!norm) return;
+  const tsv = serializeVisualRangeToTsv(props.section, visibleColIndexes.value, norm);
+  void copyToClipboard(tsv);
+}
+
+function handleTableKeydown(event: KeyboardEvent) {
+  if (editingCell.value) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitInlineEdit();
+      moveSelection(event.shiftKey ? -1 : 1, 0, false);
+      containerRef.value?.focus({ preventScroll: true });
+    } else if (event.key === "Tab") {
+      event.preventDefault();
+      commitInlineEdit();
+      moveSelection(0, event.shiftKey ? -1 : 1, false);
+      containerRef.value?.focus({ preventScroll: true });
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      cancelInlineEdit();
+    }
+    return;
+  }
+
+  const sel = currentSelection.value;
+  if (!sel) return;
+
+  const ctrl = event.ctrlKey || event.metaKey;
+  const lowerKey = event.key.toLowerCase();
+
+  if (ctrl && lowerKey === "c") {
+    event.preventDefault();
+    copySelectionToClipboard();
+    return;
+  }
+  if (ctrl && lowerKey === "a") {
+    event.preventDefault();
+    selectAllCells();
+    return;
+  }
+  if (ctrl && lowerKey === "z" && !event.shiftKey) {
+    event.preventDefault();
+    testSheetStore.undoSection(props.sessionId, props.section.id);
+    return;
+  }
+  if ((ctrl && lowerKey === "y") || (ctrl && event.shiftKey && lowerKey === "z")) {
+    event.preventDefault();
+    testSheetStore.redoSection(props.sessionId, props.section.id);
+    return;
+  }
+  if (ctrl && lowerKey === "d") {
+    event.preventDefault();
+    testSheetStore.fillDownRange(props.sessionId, props.section.id, sel, visibleColIndexes.value);
+    return;
+  }
+  if (ctrl && lowerKey === "b") {
+    event.preventDefault();
+    testSheetStore.toggleStyleFlagOnRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, "bold");
+    return;
+  }
+  if (ctrl && lowerKey === "i") {
+    event.preventDefault();
+    testSheetStore.toggleStyleFlagOnRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, "italic");
+    return;
+  }
+  if (ctrl && lowerKey === "u") {
+    event.preventDefault();
+    testSheetStore.toggleStyleFlagOnRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, "underline");
+    return;
+  }
+
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    moveSelection(1, 0, event.shiftKey);
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    moveSelection(-1, 0, event.shiftKey);
+  } else if (event.key === "ArrowRight") {
+    event.preventDefault();
+    moveSelection(0, 1, event.shiftKey);
+  } else if (event.key === "ArrowLeft") {
+    event.preventDefault();
+    moveSelection(0, -1, event.shiftKey);
+  } else if (event.key === "Tab") {
+    event.preventDefault();
+    moveSelection(0, event.shiftKey ? -1 : 1, false);
+  } else if (event.key === "Enter" || event.key === "F2") {
+    event.preventDefault();
+    startInlineEdit(sel.focus.visRow, sel.focus.visCol);
+  } else if (event.key === "Delete" || event.key === "Backspace") {
+    if (!props.section.editability.editable) return;
+    event.preventDefault();
+    testSheetStore.clearRangeValues(props.sessionId, props.section.id, sel, visibleColIndexes.value);
+  } else if (event.key.length === 1 && !ctrl && !event.altKey) {
+    if (!props.section.editability.editable) return;
+    event.preventDefault();
+    startInlineEdit(sel.focus.visRow, sel.focus.visCol, event.key);
+  }
+}
+
+function handleTablePaste(event: ClipboardEvent) {
+  const sel = currentSelection.value;
+  if (editingCell.value || !sel || !props.section.editability.editable) return;
+  const text = event.clipboardData?.getData("text/plain");
+  if (!text) return;
+  event.preventDefault();
+  const parsed = parseDataGridClipboard(text);
+  if (parsed.length === 0) return;
+
+  const norm = normalizeVisualRange(sel);
+  const expanded = expandMatrixForRange(parsed, norm);
+  const startColIdx = visibleColIndexes.value[norm.minCol];
+  if (startColIdx === undefined) return;
+  const applied = testSheetStore.pasteMatrix(props.sessionId, props.section.id, norm.minRow, startColIdx, expanded, visibleColIndexes.value);
+  if (applied > 0) {
+    toast(t("testSheet.pastedCells", { count: applied }), 2000);
+  }
+}
+
+function handleAddRow() {
+  const newIdx = testSheetStore.addNewRow(props.sessionId, props.section.id);
+  if (newIdx >= 0 && visibleColumns.value.length > 0) {
+    const visRow = props.section.workingRows.length + newIdx;
+    startInlineEdit(visRow, 0);
+  }
+}
+
+function handleDeleteActiveOrSelected() {
+  const sel = currentSelection.value;
+  if (!sel) return;
+  testSheetStore.deleteRowsInVisualRange(props.sessionId, props.section.id, sel);
+}
+
+function openCellContextMenu(event: MouseEvent, visRow: number, visCol: number) {
+  event.preventDefault();
+  const col = visibleColumns.value[visCol];
+  if (!col) return;
+  const norm = normalizedSelection.value;
+  if (!norm || !isCellInVisualRange(norm, visRow, visCol)) {
+    setRange(visRow, visCol, visRow, visCol);
+  }
+  contextTarget.value = { visRow, visCol, colIndex: col.index };
+  contextMenuPos.value = { x: event.clientX, y: event.clientY };
+  contextMenuOpen.value = true;
+}
+
+const contextMenuItems = computed<ContextMenuItem[]>(() => {
+  const target = contextTarget.value;
+  const sel = currentSelection.value;
+  if (!target || !sel) return [];
+
+  const editable = props.section.editability.editable;
+  const norm = normalizeVisualRange(sel);
+  const multiRows = norm.maxRow > norm.minRow;
+  const isExisting = target.visRow < props.section.workingRows.length;
+  const isDeleted = isExisting && deletedSet.value.has(target.visRow);
+
+  return [
+    {
+      label: t("testSheet.contextCopyCell"),
+      action: copySelectionToClipboard,
+    },
+    ...(editable && !isDeleted
+      ? [
+          {
+            label: t("testSheet.contextSetNull"),
+            action: () => {
+              testSheetStore.clearRangeValues(props.sessionId, props.section.id, sel, visibleColIndexes.value);
+            },
+          },
+        ]
+      : []),
+    ...(editable && multiRows
+      ? [
+          {
+            label: `${t("testSheet.fillDown")} (Ctrl+D)`,
+            action: () => {
+              testSheetStore.fillDownRange(props.sessionId, props.section.id, sel, visibleColIndexes.value);
+            },
+          },
+        ]
+      : []),
+    {
+      label: t("testSheet.styleBold"),
+      action: () => {
+        testSheetStore.toggleStyleFlagOnRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, "bold");
+      },
+    },
+    {
+      label: t("testSheet.contextHighlightYellow"),
+      action: () => {
+        testSheetStore.applyStyleToRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, { backgroundColor: "#fef08a" });
+      },
+    },
+    {
+      label: t("testSheet.contextHighlightGreen"),
+      action: () => {
+        testSheetStore.applyStyleToRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, { backgroundColor: "#bbf7d0" });
+      },
+    },
+    {
+      label: t("testSheet.clearFormatting"),
+      action: () => {
+        testSheetStore.clearFormattingInRange(props.sessionId, props.section.id, sel, visibleColIndexes.value);
+      },
+    },
+    ...(isExisting && isCellDirty(target.visRow, target.colIndex)
+      ? [
+          {
+            label: t("testSheet.contextRevertCell"),
+            action: () => {
+              const orig = props.section.workingRows[target.visRow]?.[target.colIndex] ?? null;
+              testSheetStore.setCellValue(props.sessionId, props.section.id, target.visRow, target.colIndex, orig);
+            },
+          },
+        ]
+      : []),
+    ...(editable && props.section.editability.allowInsert
+      ? [
+          {
+            label: t("testSheet.addRow"),
+            action: handleAddRow,
+          },
+        ]
+      : []),
+    ...(editable && (isExisting ? props.section.editability.allowDelete : true)
+      ? [
+          {
+            label: multiRows ? t("testSheet.contextDeleteSelectedRows", { count: norm.maxRow - norm.minRow + 1 }) : isExisting ? (isDeleted ? t("testSheet.contextRestoreRow") : t("testSheet.contextDeleteRow")) : t("testSheet.contextRemoveDraftRow"),
+            danger: multiRows || !isDeleted,
+            action: () => {
+              if (multiRows) {
+                testSheetStore.deleteRowsInVisualRange(props.sessionId, props.section.id, sel);
+              } else if (isExisting) {
+                testSheetStore.toggleDeleteRow(props.sessionId, props.section.id, target.visRow);
+              } else {
+                testSheetStore.removeNewRow(props.sessionId, props.section.id, target.visRow - props.section.workingRows.length);
+                testSheetStore.clearActiveSelection(props.sessionId);
+              }
+            },
+          },
+        ]
+      : []),
+  ];
+});
+
+function startResizeColumn(startEvent: PointerEvent, colIndex: number, thElement: HTMLElement | null) {
+  startEvent.preventDefault();
+  startEvent.stopPropagation();
+  const initialX = startEvent.clientX;
+  const initialWidth = props.section.columnWidths?.[colIndex] ?? thElement?.getBoundingClientRect().width ?? 140;
+  const onMove = (moveEvent: PointerEvent) => {
+    testSheetStore.setColumnWidth(props.sessionId, props.section.id, colIndex, initialWidth + (moveEvent.clientX - initialX));
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
+
+function startResizeHeight(startEvent: PointerEvent) {
+  startEvent.preventDefault();
+  const initialY = startEvent.clientY;
+  const initialHeight = props.section.heightPx;
+  const onMove = (moveEvent: PointerEvent) => {
+    testSheetStore.setSectionHeight(props.sessionId, props.section.id, initialHeight + (moveEvent.clientY - initialY));
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
+</script>
+
+<template>
+  <section :id="`test-sheet-section-${section.id}`" class="rounded-md border bg-card shadow-xs overflow-hidden">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/40 px-3 py-1.5 text-xs">
+      <div class="flex min-w-0 items-center gap-2">
+        <button
+          type="button"
+          class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-muted text-muted-foreground"
+          :aria-label="section.collapsed ? t('testSheet.expandSection') : t('testSheet.collapseSection')"
+          @click="testSheetStore.toggleSectionCollapsed(sessionId, section.id)"
+        >
+          <ChevronRight v-if="section.collapsed" class="h-3.5 w-3.5" />
+          <ChevronDown v-else class="h-3.5 w-3.5" />
+        </button>
+        <span class="font-mono text-[11px] text-muted-foreground">#{{ section.statementIndex + 1 }}</span>
+        <span class="font-semibold text-foreground truncate max-w-[280px]" :title="section.title">{{ section.title }}</span>
+        <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums">
+          {{ t("testSheet.rowCount", { count: section.workingRows.length }) }}
+        </span>
+        <span class="rounded px-1.5 py-0.5 text-[10px] font-medium" :class="section.editability.editable ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'bg-amber-500/10 text-amber-700 dark:text-amber-300'">
+          {{ editabilityHint }}
+        </span>
+        <div v-if="counts.total > 0" class="flex items-center gap-1 text-[10px] font-semibold">
+          <span v-if="counts.inserts > 0" class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">+{{ counts.inserts }}</span>
+          <span v-if="counts.updates > 0" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">~{{ counts.updates }}</span>
+          <span v-if="counts.deletes > 0" class="rounded bg-red-500/15 px-1.5 py-0.5 text-red-700 dark:text-red-300">-{{ counts.deletes }}</span>
+        </div>
+      </div>
+      <div class="flex items-center gap-1">
+        <Button variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px]" @click="showSql = !showSql">
+          <Code2 class="h-3 w-3" />
+          SQL
+        </Button>
+        <Button v-if="section.editability.editable && section.editability.allowInsert" variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px] text-emerald-700 hover:text-emerald-800 dark:text-emerald-300" @click="handleAddRow">
+          <Plus class="h-3 w-3" />
+          {{ t("testSheet.addRow") }}
+        </Button>
+        <Button v-if="section.editability.editable && section.editability.allowDelete" variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px] text-red-600 hover:text-red-700 dark:text-red-300" :disabled="!currentSelection" @click="handleDeleteActiveOrSelected">
+          <Trash2 class="h-3 w-3" />
+          {{ t("testSheet.deleteRow") }}
+        </Button>
+        <Button v-if="counts.total > 0" variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground" @click="testSheetStore.revertSectionChanges(sessionId, section.id)">
+          <RotateCcw class="h-3 w-3" />
+          {{ t("testSheet.revertSection") }}
+        </Button>
+      </div>
+    </div>
+
+    <div v-if="showSql" class="border-b bg-muted/20 px-3 py-2 font-mono text-[11px] text-foreground/90 whitespace-pre-wrap break-all">
+      {{ section.sql }}
+    </div>
+
+    <div v-if="!section.collapsed">
+      <div v-if="section.error" class="p-3 text-xs text-red-600 dark:text-red-400">
+        {{ section.error }}
+      </div>
+      <div v-else-if="visibleColumns.length === 0" class="p-3 text-xs text-muted-foreground">
+        {{ t("testSheet.noTabularColumns") }}
+      </div>
+      <div v-else>
+        <div ref="containerRef" tabindex="0" class="relative overflow-auto outline-none select-none" :style="{ height: `${section.heightPx}px` }" @keydown="handleTableKeydown" @paste="handleTablePaste">
+          <table class="w-max min-w-full border-collapse text-xs">
+            <thead class="sticky top-0 z-20 bg-muted/95 backdrop-blur-xs shadow-[inset_0_-1px_0_var(--border)]">
+              <tr>
+                <th class="sticky left-0 z-30 w-12 min-w-12 border-r bg-muted/95 px-2 py-1.5 text-center font-mono text-[11px] font-medium text-muted-foreground cursor-pointer hover:bg-muted" :title="t('testSheet.selectAllCells')" @click="selectAllCells">#</th>
+                <th
+                  v-for="(col, visCol) in visibleColumns"
+                  :key="col.index"
+                  class="relative min-w-[120px] max-w-[320px] border-r px-2.5 py-1.5 text-left font-medium text-foreground whitespace-nowrap cursor-pointer hover:bg-muted/80"
+                  :class="normalizedSelection && visCol >= normalizedSelection.minCol && visCol <= normalizedSelection.maxCol ? 'bg-primary/10' : ''"
+                  :style="getColumnWidthStyle(col.index)"
+                  @click="selectEntireColumn($event, visCol)"
+                >
+                  <div class="flex items-center justify-between gap-2 pr-1">
+                    <span class="truncate">{{ col.name }}</span>
+                    <span v-if="col.type" class="text-[10px] font-normal text-muted-foreground/80">{{ col.type }}</span>
+                  </div>
+                  <div class="absolute top-0 right-0 h-full w-1.5 cursor-col-resize hover:bg-primary/50" @pointerdown="startResizeColumn($event, col.index, ($event.currentTarget as HTMLElement).parentElement)" @click.stop />
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(_, rowIndex) in section.workingRows" :key="`row-${rowIndex}`" class="border-b transition-colors hover:bg-muted/20" :class="deletedSet.has(rowIndex) ? 'bg-red-500/10 text-red-700/80 dark:text-red-300/80 line-through' : ''">
+                <td
+                  class="sticky left-0 z-10 border-r bg-background/95 px-2 py-1 text-center font-mono text-[11px] text-muted-foreground cursor-pointer hover:bg-muted"
+                  :class="[deletedSet.has(rowIndex) ? 'bg-red-500/15 text-red-700 dark:text-red-300 font-semibold' : '', normalizedSelection && rowIndex >= normalizedSelection.minRow && rowIndex <= normalizedSelection.maxRow ? 'bg-primary/10 text-foreground font-medium' : '']"
+                  @click="selectEntireRow($event, rowIndex)"
+                  @contextmenu="openCellContextMenu($event, rowIndex, 0)"
+                >
+                  <span v-if="deletedSet.has(rowIndex)">-</span>
+                  <span v-else>{{ rowIndex + 1 }}</span>
+                </td>
+                <td
+                  v-for="(col, visCol) in visibleColumns"
+                  :key="col.index"
+                  class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell"
+                  :class="[
+                    isFocusCell(rowIndex, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(rowIndex, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '',
+                    isCellInVisualRange(normalizedFillPreview, rowIndex, visCol) ? 'outline-1 outline-dashed outline-primary/70' : '',
+                    isCellDirty(rowIndex, col.index) && !readSectionVisualCellStyle(section, rowIndex, col.index)?.backgroundColor ? 'bg-amber-500/15 dark:bg-amber-500/20' : '',
+                    existingCellValue(rowIndex, col.index) === null ? 'text-muted-foreground/60 italic' : 'text-foreground',
+                  ]"
+                  :style="[getColumnWidthStyle(col.index), getCellInlineCss(rowIndex, col.index)]"
+                  :title="isCellDirty(rowIndex, col.index) ? `${t('testSheet.baselineValue')}: ${formatCellDisplay(section.baselineRows[rowIndex]?.[col.index] ?? null)}` : formatCellDisplay(existingCellValue(rowIndex, col.index))"
+                  @pointerdown="handleCellPointerDown($event, rowIndex, visCol)"
+                  @pointerenter="handleCellPointerEnter(rowIndex, visCol)"
+                  @dblclick="startInlineEdit(rowIndex, visCol)"
+                  @contextmenu="openCellContextMenu($event, rowIndex, visCol)"
+                >
+                  <span v-if="isCellDirty(rowIndex, col.index)" class="pointer-events-none absolute top-0 right-0 h-0 w-0 border-t-[6px] border-l-[6px] border-t-amber-500 border-l-transparent" />
+                  <input v-if="isCellEditing(rowIndex, col.index)" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
+                  <span v-else>{{ formatCellDisplay(existingCellValue(rowIndex, col.index)) }}</span>
+                  <div v-if="isFillHandleCell(rowIndex, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
+                </td>
+              </tr>
+
+              <tr v-for="(newRow, newIdx) in section.newRows" :key="`new-${newIdx}`" class="border-b bg-emerald-500/10 hover:bg-emerald-500/15">
+                <td class="sticky left-0 z-10 border-r bg-emerald-500/15 px-1.5 py-1 text-center font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer" @click="selectEntireRow($event, section.workingRows.length + newIdx)">
+                  <div class="flex items-center justify-center gap-1">
+                    <span>+</span>
+                    <button type="button" class="rounded p-0.5 hover:bg-emerald-500/20" :title="t('testSheet.contextRemoveDraftRow')" @click.stop="testSheetStore.removeNewRow(sessionId, section.id, newIdx)">
+                      <Undo2 class="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                </td>
+                <td
+                  v-for="(col, visCol) in visibleColumns"
+                  :key="col.index"
+                  class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell"
+                  :class="[
+                    isFocusCell(section.workingRows.length + newIdx, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(section.workingRows.length + newIdx, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '',
+                    isCellInVisualRange(normalizedFillPreview, section.workingRows.length + newIdx, visCol) ? 'outline-1 outline-dashed outline-primary/70' : '',
+                    (newRow[col.index] ?? null) === null ? 'text-muted-foreground/60 italic' : 'text-foreground',
+                  ]"
+                  :style="[getColumnWidthStyle(col.index), getCellInlineCss(section.workingRows.length + newIdx, col.index)]"
+                  @pointerdown="handleCellPointerDown($event, section.workingRows.length + newIdx, visCol)"
+                  @pointerenter="handleCellPointerEnter(section.workingRows.length + newIdx, visCol)"
+                  @dblclick="startInlineEdit(section.workingRows.length + newIdx, visCol)"
+                  @contextmenu="openCellContextMenu($event, section.workingRows.length + newIdx, visCol)"
+                >
+                  <input v-if="isCellEditing(section.workingRows.length + newIdx, col.index)" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
+                  <span v-else>{{ formatCellDisplay(newRow[col.index] ?? null) }}</span>
+                  <div v-if="isFillHandleCell(section.workingRows.length + newIdx, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="h-1.5 cursor-row-resize bg-border/40 hover:bg-primary/40 transition-colors" :title="t('testSheet.resizeHeightHint')" @pointerdown="startResizeHeight" />
+      </div>
+    </div>
+
+    <CustomContextMenu v-model:open="contextMenuOpen" :x="contextMenuPos.x" :y="contextMenuPos.y" :items="contextMenuItems" />
+  </section>
+</template>

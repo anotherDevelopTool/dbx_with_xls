@@ -2825,7 +2825,9 @@ export interface QueryTab {
     | "dolt-version-control"
     | "plugin-workbench"
     | "plugin-filesystem"
-    | "database-search";
+    | "database-search"
+    | "test-sheet";
+  testSheetSessionId?: string;
   pluginWorkbench?: {
     /** Host command that created this tab; distinct commands can share a workbench. */
     commandId?: string;

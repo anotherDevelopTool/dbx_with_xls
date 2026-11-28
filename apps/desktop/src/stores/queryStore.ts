@@ -161,6 +161,7 @@ import { snapshotPluginWorkbenchContext } from "@/lib/plugins/pluginData";
 import { usePluginBottomDock } from "@/lib/plugins/pluginBottomDock";
 import { anySurfaceReferencesPluginConnection, pluginWorkbenchTitlesForConnection } from "@/lib/plugins/pluginConnectionSurfaces";
 import { useConnectionStore } from "@/stores/connectionStore";
+import { useTestSheetStore } from "@/stores/testSheetStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useSavedSqlStore } from "@/stores/savedSqlStore";
 import { useExportTracker } from "@/composables/useExportTracker";
@@ -4180,6 +4181,43 @@ export const useQueryStore = defineStore("query", () => {
     return registerOpenTab(tab);
   }
 
+  function openTestSheetTab(options: { sessionId: string; sourceTab: QueryTab; title: string }): string {
+    const existing = tabs.value.find((tab) => tab.mode === "test-sheet" && tab.testSheetSessionId === options.sessionId);
+    if (existing) {
+      existing.title = options.title;
+      existing.connectionId = options.sourceTab.connectionId;
+      existing.database = options.sourceTab.database;
+      existing.schema = options.sourceTab.schema;
+      existing.catalog = options.sourceTab.catalog;
+      switchTab(existing.id);
+      return existing.id;
+    }
+
+    const tab: QueryTab = {
+      id: uuid(),
+      title: options.title,
+      customTitle: true,
+      connectionId: options.sourceTab.connectionId,
+      database: options.sourceTab.database,
+      schema: options.sourceTab.schema,
+      catalog: options.sourceTab.catalog,
+      sql: "",
+      isExecuting: false,
+      isCancelling: false,
+      isExplaining: false,
+      mode: "test-sheet",
+      testSheetSessionId: options.sessionId,
+    };
+    return registerOpenTab(tab, { insertAfterTabId: options.sourceTab.id });
+  }
+
+  function activateTestSheetTab(sessionId: string): boolean {
+    const existing = tabs.value.find((tab) => tab.mode === "test-sheet" && tab.testSheetSessionId === sessionId);
+    if (!existing) return false;
+    switchTab(existing.id);
+    return true;
+  }
+
   function openDatabaseBrowser(connectionId: string) {
     const existing = tabs.value.find((tab) => tab.mode === "databases" && tab.connectionId === connectionId);
     if (existing) {
@@ -5525,6 +5563,9 @@ export const useQueryStore = defineStore("query", () => {
     if (idx < 0) return;
     persistSavedSqlEditorPosition(tabs.value[idx]);
     if (tab.mode === "sqlserver-trace") void disposeSqlServerActivityTrace(tab.id);
+    if (tab.mode === "test-sheet" && tab.testSheetSessionId) {
+      useTestSheetStore().closeSession(tab.testSheetSessionId);
+    }
     clearDataGridPendingSnapshotsForTab(id);
     beginClosingDataGridViewSnapshotsForTab(id);
     beginClosingBrowserState(id);
@@ -6030,6 +6071,9 @@ export const useQueryStore = defineStore("query", () => {
     }
     closingTabs.forEach((tab) => {
       if (tab.mode === "sqlserver-trace") void disposeSqlServerActivityTrace(tab.id);
+      if (tab.mode === "test-sheet" && tab.testSheetSessionId) {
+        useTestSheetStore().closeSession(tab.testSheetSessionId);
+      }
       clearDataGridPendingSnapshotsForTab(tab.id);
       beginClosingDataGridViewSnapshotsForTab(tab.id);
       beginClosingBrowserState(tab.id);
@@ -12626,5 +12670,7 @@ export const useQueryStore = defineStore("query", () => {
     applyQueryMetadataPatch,
     getResourceLifecycleDiagnostics: () => resourceLifecycleDiagnostics(tabs.value),
     notifyConnectionMayBeLost,
+    openTestSheetTab,
+    activateTestSheetTab,
   };
 });

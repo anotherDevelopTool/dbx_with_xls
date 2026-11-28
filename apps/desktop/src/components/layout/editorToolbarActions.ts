@@ -49,6 +49,9 @@ export interface EditorToolbarActions {
   pasteSqlInCondition(): void;
   multiExecute(): void;
   previewChanges(tabId: string): void;
+  testSheetExport(tabId: string): void;
+  testSheetImport(tabId: string): void;
+  testSheetDiff(tabId: string): void;
   changeConnection(tabId: string, connectionId: string): void;
   changeCatalog(tabId: string, catalog: string | undefined, database: string): void;
   changeDatabase(tabId: string, database: string): void;
@@ -103,6 +106,9 @@ export function createNoopEditorToolbarActions(): EditorToolbarActions {
     pasteSqlInCondition: noop,
     multiExecute: noop,
     previewChanges: noop,
+    testSheetExport: noop,
+    testSheetImport: noop,
+    testSheetDiff: noop,
     changeConnection: noop,
     changeCatalog: noop,
     changeDatabase: noop,

@@ -28,6 +28,8 @@ import WelcomeScreen from "@/components/layout/WelcomeScreen.vue";
 import type { ConfigTab } from "@/components/connection/ConnectionDialog.vue";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useQueryStore } from "@/stores/queryStore";
+import { useTestSheetStore } from "@/stores/testSheetStore";
+import TestSheetImportPreviewDialog from "@/components/test-sheet/TestSheetImportPreviewDialog.vue";
 import { useTableCopyTaskStore } from "@/stores/tableCopyTaskStore";
 import { usePlDebugStore } from "@/stores/plDebugStore";
 import { dispatchPlDebugStepShortcut } from "@/lib/editor/plDebugStepShortcut";
@@ -1372,6 +1374,9 @@ provide(EDITOR_TOOLBAR_ACTIONS, {
   pasteSqlInCondition: pasteClipboardAsSqlInCondition,
   multiExecute: requestMultiDbExecute,
   previewChanges: requestActiveEditorPreviewChanges,
+  testSheetExport: handleTestSheetExport,
+  testSheetImport: handleTestSheetImport,
+  testSheetDiff: handleTestSheetDiff,
   changeConnection: changeActiveConnection,
   changeCatalog: changeActiveCatalog,
   changeDatabase: changeActiveDatabase,
@@ -1391,6 +1396,39 @@ provide(EDITOR_TOOLBAR_ACTIONS, {
 // preview-changes button into the workspace routing (see merge notes).
 function requestActiveEditorPreviewChanges() {
   void contentAreaRef.value?.requestQueryEditorPreviewChanges?.();
+}
+
+const testSheetStore = useTestSheetStore();
+const toolbarTestSheetImportOpen = ref(false);
+const toolbarTestSheetImportSessionId = ref<string | undefined>(undefined);
+const toolbarTestSheetImportSession = computed(() => testSheetStore.getSession(toolbarTestSheetImportSessionId.value));
+
+async function handleTestSheetExport(tabId: string) {
+  const tab = queryStore.tabs.find((item) => item.id === tabId);
+  if (!tab) return;
+  const sql = contentAreaRef.value?.captureQueryEditorExecutionSnapshot?.(tabId)?.fullSql ?? tab.sql;
+  try {
+    await testSheetStore.exportFromQueryTab(tabId, sql);
+  } catch (error: unknown) {
+    toast(error instanceof Error ? error.message : String(error), 5000);
+  }
+}
+
+function handleTestSheetImport(tabId: string) {
+  const session = testSheetStore.getSessionForSourceTab(tabId);
+  if (!session) return;
+  toolbarTestSheetImportSessionId.value = session.id;
+  toolbarTestSheetImportOpen.value = true;
+}
+
+async function handleTestSheetDiff(tabId: string) {
+  const session = testSheetStore.getSessionForSourceTab(tabId);
+  if (!session) return;
+  try {
+    await testSheetStore.diffSession(session.id);
+  } catch (error: unknown) {
+    toast(error instanceof Error ? error.message : String(error), 5000);
+  }
 }
 
 const multiExecuteDatabaseType = ref<DatabaseType>();
@@ -6373,6 +6411,7 @@ onUnmounted(() => {
         <QuickOpenDialog :open="showQuickOpen" :initial-content-mode="quickOpenForceContent" @update:open="showQuickOpen = $event" @select="handleQuickOpenSelect" />
         <OracleTypeManagementDialog v-if="oracleTypeManagementRequest" />
         <RecentClosedTabsDialog v-if="showRecentTables" v-model:open="showRecentTables" tables-only />
+        <TestSheetImportPreviewDialog v-model:open="toolbarTestSheetImportOpen" :session="toolbarTestSheetImportSession" />
         <TabSwitcherDialog :open="showTabSwitcher" :tabs="tabSwitcherTabs" :selected-index="tabSwitcherIndex" :shortcut-hint="tabSwitcherShortcutHint" @update:open="handleTabSwitcherOpenChange" @update:selected-index="tabSwitcherIndex = $event" @select="handleTabSwitcherSelect" />
       </div>
       <Teleport to="body">

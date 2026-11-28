@@ -147,7 +147,7 @@ function shouldPersistTabSql(tab: QueryTab) {
 // its request is in flight would restore an empty source tab after restart,
 // because the request itself is intentionally not durable.
 function shouldPersistOpenTab(tab: QueryTab): boolean {
-  return !tab.sourceLoad || !!tab.typeManagementDraft;
+  return (!tab.sourceLoad || !!tab.typeManagementDraft) && tab.mode !== "test-sheet";
 }
 
 function restoredOriginalSql(tab: SavedOpenTab, mode: QueryTab["mode"], sql: string) {

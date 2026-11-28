@@ -1,0 +1,1074 @@
+import { defineStore } from "pinia";
+import { ref } from "vue";
+import * as api from "@/lib/backend/api";
+import { useConnectionStore } from "@/stores/connectionStore";
+import { useQueryStore } from "@/stores/queryStore";
+import { useSettingsStore } from "@/stores/settingsStore";
+import { formatError } from "@/lib/backend/errorUtils";
+import type { CellValue } from "@/lib/dataGrid/cellValue";
+import type { DataGridTableMeta } from "@/lib/dataGrid/dataGridSql";
+import { loadTableMetadata } from "@/lib/metadata/tableMetadataCache";
+import { allEditableColumnsWriteable, allPrimaryKeysPresent, foldUnquotedPostgresMetadataIdentifier, resolveMetadataColumnName, sourceColumnsForResult, type EditableQueryInfo, type EditableQuerySource } from "@/lib/sql/sqlAnalysis";
+import { buildQueryWithHiddenPrimaryKeys } from "@/lib/sql/editableQueryHiddenKeys";
+import { queryTimeoutSecsForConnection } from "@/lib/sql/queryTimeout";
+import { effectiveQueryResultMaxRows } from "@/lib/dataGrid/queryResultRowLimit";
+import { connectionQueryExecutionSchema, connectionUsesDatabaseObjectTreeMode, effectiveDatabaseTypeForConnection, metadataSchemaForConnection } from "@/lib/database/jdbcDialect";
+import { uuid } from "@/lib/common/utils";
+import { cellsEqual, computeTestSheetSectionDiff } from "@/lib/testSheet/testSheetDiff";
+import { executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount } from "@/lib/testSheet/testSheetImport";
+import { mergeTestSheetCellStyle, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle } from "@/lib/testSheet/testSheetSelection";
+import { deriveTestSheetStatementTitle, extractTestSheetStatements } from "@/lib/testSheet/testSheetSql";
+import type { ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
+import type { TestSheetActiveSelection, TestSheetCellStyle, TestSheetImportPlan, TestSheetSection, TestSheetSectionEditability, TestSheetSession, TestSheetViewMode, TestSheetVisualRange } from "@/types/testSheet";
+
+function cloneRows(rows: readonly CellValue[][]): CellValue[][] {
+  return rows.map((row) => [...row]);
+}
+
+function cloneNestedRecord<T extends object>(source: Record<number, Record<number, T>>): Record<number, Record<number, T>> {
+  const copy: Record<number, Record<number, T>> = {};
+  for (const [rKey, cols] of Object.entries(source)) {
+    const colCopy: Record<number, T> = {};
+    for (const [cKey, val] of Object.entries(cols)) {
+      colCopy[Number(cKey)] = { ...val };
+    }
+    copy[Number(rKey)] = colCopy;
+  }
+  return copy;
+}
+
+function cloneDirtyRows(source: Record<number, Record<number, CellValue>>): Record<number, Record<number, CellValue>> {
+  const copy: Record<number, Record<number, CellValue>> = {};
+  for (const [rKey, cols] of Object.entries(source)) {
+    copy[Number(rKey)] = { ...cols };
+  }
+  return copy;
+}
+
+interface SectionUndoSnapshot {
+  dirtyRows: Record<number, Record<number, CellValue>>;
+  deletedRows: number[];
+  newRows: CellValue[][];
+  cellStyles: Record<number, Record<number, TestSheetCellStyle>>;
+  newRowStyles: Record<number, Record<number, TestSheetCellStyle>>;
+}
+
+const MAX_UNDO_HISTORY = 50;
+
+function editableSourcesFromAnalysis(analysis: EditableQueryInfo): EditableQuerySource[] {
+  if (analysis.sources?.length) return analysis.sources;
+  return [
+    {
+      key: `${analysis.tableAlias ?? analysis.tableName}:0`,
+      catalog: analysis.catalog,
+      catalogQuoted: analysis.catalogQuoted,
+      schema: analysis.schema,
+      schemaQuoted: analysis.schemaQuoted,
+      tableName: analysis.tableName,
+      tableNameQuoted: analysis.tableNameQuoted,
+      alias: analysis.tableAlias,
+    },
+  ];
+}
+
+function bindSectionColumnsForSource(dbType: string, analysis: EditableQueryInfo, source: EditableQuerySource, tableColumns: readonly { name: string }[]): EditableQueryInfo {
+  const metadataNames = tableColumns.map((col) => col.name);
+  return {
+    ...analysis,
+    columns: analysis.columns.map((column) => {
+      if (!column.sourceName) return column;
+      if (column.sourceKey && column.sourceKey !== source.key) return column;
+      if (!column.sourceKey && column.sourceQualifier) return column;
+      const canonical = resolveMetadataColumnName(dbType, column.sourceName, column.sourceNameQuoted, metadataNames);
+      if (!canonical) return column;
+      return { ...column, sourceName: canonical, sourceKey: source.key };
+    }),
+  };
+}
+
+function expandStarColumns(analysis: EditableQueryInfo, source: EditableQuerySource, tableColumns: readonly { name: string }[]): EditableQueryInfo {
+  if (analysis.selectStar || !analysis.columns.some((col) => col.star)) return analysis;
+  return {
+    ...analysis,
+    columns: analysis.columns.flatMap((col) => {
+      if (!col.star) return [col];
+      if (col.sourceKey && col.sourceKey !== source.key) return [col];
+      return tableColumns.map((tableCol) => ({
+        resultName: tableCol.name,
+        sourceName: tableCol.name,
+        sourceKey: source.key,
+        star: false,
+        expression: tableCol.name,
+      }));
+    }),
+  };
+}
+
+function resolveSectionMetadataTarget(sourceTab: Pick<QueryTab, "connectionId" | "database" | "schema" | "catalog">, source: EditableQuerySource, conn: ConnectionConfig | undefined, dbType: string, executionDatabase: string) {
+  const qualifiedDatabase = dbType === "sqlserver" ? source.catalog : connectionUsesDatabaseObjectTreeMode(conn) ? source.schema : undefined;
+  const database = qualifiedDatabase || executionDatabase || conn?.database || sourceTab.database;
+  const foldedSchema = foldUnquotedPostgresMetadataIdentifier(dbType, source.schema, source.schemaQuoted);
+  const rawSchema = foldedSchema || (dbType === "sqlserver" ? "" : sourceTab.schema) || "";
+  const resolvedSchema = (dbType === "sqlserver" && !source.schema) || ((dbType === "postgres" || dbType === "kwdb") && !source.schema && !sourceTab.schema) ? "" : metadataSchemaForConnection(conn, database, rawSchema || undefined);
+  const tableName = foldUnquotedPostgresMetadataIdentifier(dbType, source.tableName, source.tableNameQuoted) ?? source.tableName;
+  const catalog = source.catalog ?? sourceTab.catalog;
+
+  return {
+    connectionId: sourceTab.connectionId,
+    database,
+    schema: resolvedSchema || "",
+    tableName,
+    databaseType: dbType,
+    driverProfile: conn?.driver_profile || conn?.db_type,
+    catalog,
+    writeSchema: dbType === "sqlserver" && !source.schema ? undefined : resolvedSchema || undefined,
+  };
+}
+
+async function resolveStatementExecutionAndEditability(
+  sourceTab: Pick<QueryTab, "connectionId" | "database" | "schema" | "catalog">,
+  sql: string,
+  conn: ConnectionConfig | undefined,
+  effectiveDbType: DatabaseType | undefined,
+  executionDatabase: string,
+): Promise<{
+  executedSql: string;
+  editabilityPromise: (result: QueryResult) => Promise<TestSheetSectionEditability>;
+}> {
+  if (!effectiveDbType) {
+    return {
+      executedSql: sql,
+      editabilityPromise: async () => ({ editable: false, reason: "metadata-unavailable", allowInsert: false, allowDelete: false }),
+    };
+  }
+
+  try {
+    const editability = await api.analyzeEditableQueryEditability(sql);
+    if (!editability.editable) {
+      return {
+        executedSql: sql,
+        editabilityPromise: async () => ({ editable: false, reason: editability.reason, allowInsert: false, allowDelete: false }),
+      };
+    }
+
+    const sources = editableSourcesFromAnalysis(editability.analysis);
+    if (sources.length !== 1) {
+      return {
+        executedSql: sql,
+        editabilityPromise: async () => ({ editable: false, reason: "complex-source", allowInsert: false, allowDelete: false }),
+      };
+    }
+
+    const source = sources[0]!;
+    const metaReq = resolveSectionMetadataTarget(sourceTab, source, conn, effectiveDbType, executionDatabase);
+    const loaded = await loadTableMetadata({
+      connectionId: metaReq.connectionId,
+      database: metaReq.database,
+      schema: metaReq.schema,
+      tableName: metaReq.tableName,
+      databaseType: metaReq.databaseType,
+      driverProfile: metaReq.driverProfile,
+      catalog: metaReq.catalog,
+    });
+    const metadata = loaded.metadata;
+    if (!metadata.columns.length || metadata.tableType?.toUpperCase().includes("VIEW")) {
+      return {
+        executedSql: sql,
+        editabilityPromise: async () => ({ editable: false, reason: "metadata-unavailable", allowInsert: false, allowDelete: false }),
+      };
+    }
+
+    const tableMeta: DataGridTableMeta = {
+      catalog: metaReq.catalog,
+      database: metaReq.database,
+      schema: metaReq.writeSchema || metadata.schema,
+      tableName: metadata.tableName,
+      primaryKeys: metadata.primaryKeys,
+      columns: metadata.columns,
+    };
+
+    const primaryKeys = metadata.primaryKeys;
+    const boundAnalysis = expandStarColumns(bindSectionColumnsForSource(effectiveDbType, editability.analysis, source, metadata.columns), source, metadata.columns);
+    const existingResultNames = boundAnalysis.columns.map((c) => c.resultName);
+    const missingPks = primaryKeys.filter((pk) => {
+      if (boundAnalysis.selectStar) return false;
+      return !boundAnalysis.columns.some((col) => (col.sourceName ?? col.resultName).toLowerCase() === pk.toLowerCase());
+    });
+
+    let executedSql = sql;
+    let hiddenPks: Array<{ sourceName: string; alias: string }> = [];
+    if (missingPks.length > 0) {
+      const hiddenQuery = buildQueryWithHiddenPrimaryKeys({
+        sql,
+        databaseType: effectiveDbType,
+        primaryKeys: missingPks,
+        existingResultNames,
+      });
+      if (hiddenQuery?.sql) {
+        executedSql = hiddenQuery.sql;
+        hiddenPks = hiddenQuery.projections;
+      }
+    }
+
+    return {
+      executedSql,
+      editabilityPromise: async (result: QueryResult): Promise<TestSheetSectionEditability> => {
+        if (result.execution_error) {
+          return { editable: false, reason: "error", tableMeta, allowInsert: false, allowDelete: false };
+        }
+        if (primaryKeys.length === 0) {
+          return { editable: false, reason: "no-primary-key", tableMeta, allowInsert: false, allowDelete: false };
+        }
+
+        const sourceCols = sourceColumnsForResult(boundAnalysis, result.columns, source.key, effectiveDbType, primaryKeys);
+        if (sourceCols && hiddenPks.length > 0) {
+          for (const proj of hiddenPks) {
+            const idx = result.columns.findIndex((c) => c.toLowerCase() === proj.alias.toLowerCase());
+            if (idx >= 0) sourceCols[idx] = proj.sourceName;
+          }
+        }
+
+        let pkPresent = false;
+        if (boundAnalysis.selectStar) {
+          const metadataNames = metadata.columns.map((c) => c.name);
+          const canonical = result.columns.flatMap((c) => {
+            const name = resolveMetadataColumnName(effectiveDbType, c, undefined, metadataNames);
+            return name ? [name] : [];
+          });
+          pkPresent = allPrimaryKeysPresent(primaryKeys, canonical);
+        } else {
+          pkPresent = primaryKeys.every((pk) => sourceCols?.some((sc) => sc?.toLowerCase() === pk.toLowerCase()));
+        }
+
+        if (!pkPresent) {
+          return { editable: false, reason: "primary-key-not-returned", tableMeta, allowInsert: false, allowDelete: false };
+        }
+        if (!allEditableColumnsWriteable(boundAnalysis, result.columns, undefined, effectiveDbType)) {
+          return { editable: false, reason: "aliased-columns", tableMeta, allowInsert: false, allowDelete: false };
+        }
+        return {
+          editable: true,
+          tableMeta,
+          sourceColumns: sourceCols,
+          allowInsert: true,
+          allowDelete: true,
+        };
+      },
+    };
+  } catch {
+    return {
+      executedSql: sql,
+      editabilityPromise: async () => ({ editable: false, reason: "metadata-unavailable", allowInsert: false, allowDelete: false }),
+    };
+  }
+}
+
+export const useTestSheetStore = defineStore("testSheet", () => {
+  const sessions = ref<Record<string, TestSheetSession>>({});
+  const sourceTabToSessionId = ref<Record<string, string>>({});
+  const activeSelection = ref<TestSheetActiveSelection | null>(null);
+  const sectionHistory = ref<Record<string, { past: SectionUndoSnapshot[]; future: SectionUndoSnapshot[] }>>({});
+
+  function captureSnapshot(section: TestSheetSection): SectionUndoSnapshot {
+    return {
+      dirtyRows: cloneDirtyRows(section.dirtyRows),
+      deletedRows: [...section.deletedRows],
+      newRows: cloneRows(section.newRows),
+      cellStyles: cloneNestedRecord(section.cellStyles),
+      newRowStyles: cloneNestedRecord(section.newRowStyles),
+    };
+  }
+
+  function restoreSnapshot(section: TestSheetSection, snapshot: SectionUndoSnapshot) {
+    section.dirtyRows = cloneDirtyRows(snapshot.dirtyRows);
+    section.deletedRows = [...snapshot.deletedRows];
+    section.newRows = cloneRows(snapshot.newRows);
+    section.cellStyles = cloneNestedRecord(snapshot.cellStyles);
+    section.newRowStyles = cloneNestedRecord(snapshot.newRowStyles);
+  }
+
+  function pushUndoSnapshot(section: TestSheetSection) {
+    const entry = sectionHistory.value[section.id] ?? { past: [], future: [] };
+    entry.past.push(captureSnapshot(section));
+    if (entry.past.length > MAX_UNDO_HISTORY) {
+      entry.past.shift();
+    }
+    entry.future = [];
+    sectionHistory.value[section.id] = entry;
+  }
+
+  function canUndo(sectionId: string | undefined): boolean {
+    return Boolean(sectionId && (sectionHistory.value[sectionId]?.past.length ?? 0) > 0);
+  }
+
+  function canRedo(sectionId: string | undefined): boolean {
+    return Boolean(sectionId && (sectionHistory.value[sectionId]?.future.length ?? 0) > 0);
+  }
+
+  function undoSection(sessionId: string, sectionId: string): boolean {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    const entry = sectionHistory.value[sectionId];
+    if (!section || !entry || entry.past.length === 0) return false;
+    entry.future.push(captureSnapshot(section));
+    const previous = entry.past.pop()!;
+    restoreSnapshot(section, previous);
+    return true;
+  }
+
+  function redoSection(sessionId: string, sectionId: string): boolean {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    const entry = sectionHistory.value[sectionId];
+    if (!section || !entry || entry.future.length === 0) return false;
+    entry.past.push(captureSnapshot(section));
+    const next = entry.future.pop()!;
+    restoreSnapshot(section, next);
+    return true;
+  }
+
+  function setActiveSelection(selection: TestSheetActiveSelection | null) {
+    activeSelection.value = selection
+      ? {
+          sessionId: selection.sessionId,
+          sectionId: selection.sectionId,
+          anchor: { ...selection.anchor },
+          focus: { ...selection.focus },
+        }
+      : null;
+  }
+
+  function clearActiveSelection(sessionId?: string) {
+    if (!sessionId || activeSelection.value?.sessionId === sessionId) {
+      activeSelection.value = null;
+    }
+  }
+
+  function getSelectionForSection(sessionId: string, sectionId: string): TestSheetActiveSelection | null {
+    const sel = activeSelection.value;
+    if (!sel || sel.sessionId !== sessionId || sel.sectionId !== sectionId) return null;
+    return sel;
+  }
+
+  function sectionVisibleColIndexes(section: Pick<TestSheetSection, "columns" | "hiddenColumnIndexes">): number[] {
+    const hidden = new Set(section.hiddenColumnIndexes);
+    const indexes: number[] = [];
+    for (let i = 0; i < section.columns.length; i += 1) {
+      if (!hidden.has(i)) indexes.push(i);
+    }
+    return indexes;
+  }
+
+  function getSession(sessionId: string | undefined): TestSheetSession | undefined {
+    return sessionId ? sessions.value[sessionId] : undefined;
+  }
+
+  function getSessionForSourceTab(sourceTabId: string | undefined): TestSheetSession | undefined {
+    if (!sourceTabId) return undefined;
+    const sessionId = sourceTabToSessionId.value[sourceTabId];
+    return sessionId ? sessions.value[sessionId] : undefined;
+  }
+
+  function getTotalDirtyCountForSourceTab(sourceTabId: string | undefined): number {
+    const session = getSessionForSourceTab(sourceTabId);
+    return session ? sessionTotalChangeCount(session) : 0;
+  }
+
+  function setViewMode(sessionId: string, mode: TestSheetViewMode) {
+    const session = sessions.value[sessionId];
+    if (session) session.viewMode = mode;
+  }
+
+  function toggleSectionCollapsed(sessionId: string, sectionId: string, collapsed?: boolean) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (section) section.collapsed = collapsed ?? !section.collapsed;
+  }
+
+  function setAllSectionsCollapsed(sessionId: string, collapsed: boolean) {
+    const session = sessions.value[sessionId];
+    if (!session) return;
+    for (const section of session.sections) {
+      section.collapsed = collapsed;
+    }
+  }
+
+  function setSectionHeight(sessionId: string, sectionId: string, heightPx: number) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (section) section.heightPx = Math.max(160, Math.min(760, Math.round(heightPx)));
+  }
+
+  function setSectionCustomKeyColumns(sessionId: string, sectionId: string, keyColumns: string[]) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section) return;
+    section.customKeyColumns = [...keyColumns];
+    if (section.diff && !section.diff.error) {
+      section.diff = computeTestSheetSectionDiff({
+        baselineColumns: section.columns,
+        baselineRows: section.baselineRows,
+        latestColumns: section.diff.latestColumns,
+        latestRows: section.diff.latestRows,
+        hiddenColumnIndexes: section.hiddenColumnIndexes,
+        keyColumns: section.editability.tableMeta?.primaryKeys,
+        customKeyColumns: section.customKeyColumns,
+        computedAt: section.diff.computedAt,
+      });
+    }
+  }
+
+  function setColumnWidth(sessionId: string, sectionId: string, colIndex: number, widthPx: number) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section) return;
+    if (!section.columnWidths) section.columnWidths = {};
+    section.columnWidths[colIndex] = Math.max(72, Math.min(640, Math.round(widthPx)));
+  }
+
+  function applyCellValueMutation(section: TestSheetSection, rowIndex: number, colIndex: number, value: CellValue): boolean {
+    const baseRow = section.workingRows[rowIndex];
+    if (!baseRow) return false;
+    const original = baseRow[colIndex] ?? null;
+    if (cellsEqual(original, value)) {
+      if (section.dirtyRows[rowIndex] && Object.prototype.hasOwnProperty.call(section.dirtyRows[rowIndex], colIndex)) {
+        delete section.dirtyRows[rowIndex][colIndex];
+        if (Object.keys(section.dirtyRows[rowIndex]).length === 0) {
+          delete section.dirtyRows[rowIndex];
+        }
+        return true;
+      }
+      return false;
+    }
+    const existing = section.dirtyRows[rowIndex]?.[colIndex];
+    if (existing !== undefined && cellsEqual(existing, value)) return false;
+    if (!section.dirtyRows[rowIndex]) {
+      section.dirtyRows[rowIndex] = {};
+    }
+    section.dirtyRows[rowIndex][colIndex] = value;
+    return true;
+  }
+
+  function setCellValue(sessionId: string, sectionId: string, rowIndex: number, colIndex: number, value: CellValue, options?: { recordHistory?: boolean }) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section || !section.editability.editable) return;
+    if (options?.recordHistory !== false) {
+      const baseRow = section.workingRows[rowIndex];
+      if (!baseRow) return;
+      const current = section.dirtyRows[rowIndex] && Object.prototype.hasOwnProperty.call(section.dirtyRows[rowIndex], colIndex) ? section.dirtyRows[rowIndex][colIndex] : (baseRow[colIndex] ?? null);
+      if (cellsEqual(current ?? null, value)) return;
+      pushUndoSnapshot(section);
+    }
+    applyCellValueMutation(section, rowIndex, colIndex, value);
+  }
+
+  function addNewRow(sessionId: string, sectionId: string, initialValues?: CellValue[], options?: { recordHistory?: boolean }): number {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section || !section.editability.editable || !section.editability.allowInsert) return -1;
+    if (options?.recordHistory !== false) pushUndoSnapshot(section);
+    const row = section.columns.map((_, idx) => initialValues?.[idx] ?? null);
+    section.newRows.push(row);
+    return section.newRows.length - 1;
+  }
+
+  function updateNewRowCell(sessionId: string, sectionId: string, newRowIndex: number, colIndex: number, value: CellValue, options?: { recordHistory?: boolean }) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section || !section.editability.editable || !section.editability.allowInsert) return;
+    const row = section.newRows[newRowIndex];
+    if (!row) return;
+    if (cellsEqual(row[colIndex] ?? null, value)) return;
+    if (options?.recordHistory !== false) pushUndoSnapshot(section);
+    row[colIndex] = value;
+  }
+
+  function removeNewRow(sessionId: string, sectionId: string, newRowIndex: number) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section) return;
+    if (newRowIndex >= 0 && newRowIndex < section.newRows.length) {
+      pushUndoSnapshot(section);
+      section.newRows.splice(newRowIndex, 1);
+      // Shift newRowStyles keys above the removed draft row.
+      const nextStyles: Record<number, Record<number, TestSheetCellStyle>> = {};
+      for (const [key, val] of Object.entries(section.newRowStyles)) {
+        const idx = Number(key);
+        if (idx < newRowIndex) nextStyles[idx] = val;
+        else if (idx > newRowIndex) nextStyles[idx - 1] = val;
+      }
+      section.newRowStyles = nextStyles;
+    }
+  }
+
+  function toggleDeleteRow(sessionId: string, sectionId: string, rowIndex: number) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section || !section.editability.editable || !section.editability.allowDelete) return;
+    pushUndoSnapshot(section);
+    const existingIdx = section.deletedRows.indexOf(rowIndex);
+    if (existingIdx >= 0) {
+      section.deletedRows.splice(existingIdx, 1);
+    } else {
+      section.deletedRows.push(rowIndex);
+    }
+  }
+
+  function deleteRowsInVisualRange(sessionId: string, sectionId: string, range: TestSheetVisualRange) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section || !section.editability.editable) return;
+    const norm = normalizeVisualRange(range);
+    const existingCount = section.workingRows.length;
+    pushUndoSnapshot(section);
+
+    const newIndicesToRemove: number[] = [];
+    for (let r = norm.minRow; r <= norm.maxRow; r += 1) {
+      if (r < existingCount) {
+        if (section.editability.allowDelete && !section.deletedRows.includes(r)) {
+          section.deletedRows.push(r);
+        }
+      } else {
+        newIndicesToRemove.push(r - existingCount);
+      }
+    }
+    if (newIndicesToRemove.length > 0) {
+      const removeSet = new Set(newIndicesToRemove);
+      const nextNewRows: CellValue[][] = [];
+      const nextNewStyles: Record<number, Record<number, TestSheetCellStyle>> = {};
+      section.newRows.forEach((row, idx) => {
+        if (!removeSet.has(idx)) {
+          const targetIdx = nextNewRows.length;
+          nextNewRows.push(row);
+          if (section.newRowStyles[idx]) {
+            nextNewStyles[targetIdx] = section.newRowStyles[idx];
+          }
+        }
+      });
+      section.newRows = nextNewRows;
+      section.newRowStyles = nextNewStyles;
+    }
+  }
+
+  function revertSectionChanges(sessionId: string, sectionId: string) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section) return;
+    if (Object.keys(section.dirtyRows).length === 0 && section.deletedRows.length === 0 && section.newRows.length === 0) return;
+    pushUndoSnapshot(section);
+    section.dirtyRows = {};
+    section.deletedRows = [];
+    section.newRows = [];
+    section.newRowStyles = {};
+  }
+
+  function setVisualCellValue(section: TestSheetSection, visRow: number, colIndex: number, value: CellValue): boolean {
+    const existingCount = section.workingRows.length;
+    if (visRow < existingCount) {
+      return applyCellValueMutation(section, visRow, colIndex, value);
+    }
+    if (!section.editability.allowInsert) return false;
+    const newRowIdx = visRow - existingCount;
+    while (section.newRows.length <= newRowIdx) {
+      section.newRows.push(section.columns.map(() => null));
+    }
+    const row = section.newRows[newRowIdx]!;
+    if (cellsEqual(row[colIndex] ?? null, value)) return false;
+    row[colIndex] = value;
+    return true;
+  }
+
+  function pasteMatrix(sessionId: string, sectionId: string, startVisualRow: number, startColIndex: number, matrix: CellValue[][], visibleColIndexes: number[]): number {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section || !section.editability.editable || matrix.length === 0) return 0;
+
+    const startVisColIdx = visibleColIndexes.indexOf(startColIndex);
+    if (startVisColIdx < 0) return 0;
+
+    pushUndoSnapshot(section);
+    let applied = 0;
+
+    for (let r = 0; r < matrix.length; r += 1) {
+      const targetVisualRow = startVisualRow + r;
+      if (targetVisualRow >= section.workingRows.length && !section.editability.allowInsert) break;
+      const values = matrix[r] ?? [];
+      for (let c = 0; c < values.length; c += 1) {
+        const targetColIdx = visibleColIndexes[startVisColIdx + c];
+        if (targetColIdx === undefined) break;
+        setVisualCellValue(section, targetVisualRow, targetColIdx, values[c] ?? null);
+        applied += 1;
+      }
+    }
+    return applied;
+  }
+
+  function clearRangeValues(sessionId: string, sectionId: string, range: TestSheetVisualRange, visibleColIndexes: readonly number[]): number {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section || !section.editability.editable) return 0;
+    const norm = normalizeVisualRange(range);
+    pushUndoSnapshot(section);
+    let cleared = 0;
+    for (let r = norm.minRow; r <= norm.maxRow; r += 1) {
+      for (let c = norm.minCol; c <= norm.maxCol; c += 1) {
+        const colIndex = visibleColIndexes[c];
+        if (colIndex === undefined) continue;
+        if (setVisualCellValue(section, r, colIndex, null)) cleared += 1;
+      }
+    }
+    return cleared;
+  }
+
+  function fillDownRange(sessionId: string, sectionId: string, range: TestSheetVisualRange, visibleColIndexes: readonly number[]): number {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section || !section.editability.editable) return 0;
+    const norm = normalizeVisualRange(range);
+    if (norm.maxRow <= norm.minRow) return 0;
+    pushUndoSnapshot(section);
+    let filled = 0;
+    for (let c = norm.minCol; c <= norm.maxCol; c += 1) {
+      const colIndex = visibleColIndexes[c];
+      if (colIndex === undefined) continue;
+      const sourceVal = readSectionVisualCell(section, norm.minRow, colIndex);
+      for (let r = norm.minRow + 1; r <= norm.maxRow; r += 1) {
+        if (setVisualCellValue(section, r, colIndex, sourceVal)) filled += 1;
+      }
+    }
+    return filled;
+  }
+
+  function fillRangeFromSource(sessionId: string, sectionId: string, sourceRange: TestSheetVisualRange, targetRange: TestSheetVisualRange, visibleColIndexes: readonly number[]): number {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section || !section.editability.editable) return 0;
+    const src = normalizeVisualRange(sourceRange);
+    const dst = normalizeVisualRange(targetRange);
+    const srcRows = src.maxRow - src.minRow + 1;
+    const srcCols = src.maxCol - src.minCol + 1;
+    if (srcRows <= 0 || srcCols <= 0) return 0;
+
+    pushUndoSnapshot(section);
+    let filled = 0;
+    for (let r = dst.minRow; r <= dst.maxRow; r += 1) {
+      if (r >= section.workingRows.length && !section.editability.allowInsert) break;
+      const srcRowOffset = (((r - src.minRow) % srcRows) + srcRows) % srcRows;
+      for (let c = dst.minCol; c <= dst.maxCol; c += 1) {
+        if (r >= src.minRow && r <= src.maxRow && c >= src.minCol && c <= src.maxCol) continue;
+        const targetColIdx = visibleColIndexes[c];
+        const srcColOffset = (((c - src.minCol) % srcCols) + srcCols) % srcCols;
+        const srcColIdx = visibleColIndexes[src.minCol + srcColOffset];
+        if (targetColIdx === undefined || srcColIdx === undefined) continue;
+        const val = readSectionVisualCell(section, src.minRow + srcRowOffset, srcColIdx);
+        if (setVisualCellValue(section, r, targetColIdx, val)) filled += 1;
+      }
+    }
+    return filled;
+  }
+
+  function mutateVisualCellStyle(section: TestSheetSection, visRow: number, colIndex: number, nextStyle: TestSheetCellStyle | undefined) {
+    const existingCount = section.workingRows.length;
+    const targetMap = visRow < existingCount ? section.cellStyles : section.newRowStyles;
+    const rowKey = visRow < existingCount ? visRow : visRow - existingCount;
+    if (!nextStyle) {
+      if (targetMap[rowKey]) {
+        delete targetMap[rowKey][colIndex];
+        if (Object.keys(targetMap[rowKey]).length === 0) {
+          delete targetMap[rowKey];
+        }
+      }
+      return;
+    }
+    if (!targetMap[rowKey]) {
+      targetMap[rowKey] = {};
+    }
+    targetMap[rowKey][colIndex] = nextStyle;
+  }
+
+  function applyStyleToRange(sessionId: string, sectionId: string, range: TestSheetVisualRange, visibleColIndexes: readonly number[], patch: Partial<TestSheetCellStyle>) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section) return;
+    const norm = normalizeVisualRange(range);
+    pushUndoSnapshot(section);
+    for (let r = norm.minRow; r <= norm.maxRow; r += 1) {
+      for (let c = norm.minCol; c <= norm.maxCol; c += 1) {
+        const colIndex = visibleColIndexes[c];
+        if (colIndex === undefined) continue;
+        const current = readSectionVisualCellStyle(section, r, colIndex);
+        mutateVisualCellStyle(section, r, colIndex, mergeTestSheetCellStyle(current, patch));
+      }
+    }
+  }
+
+  function toggleStyleFlagOnRange(sessionId: string, sectionId: string, range: TestSheetVisualRange, visibleColIndexes: readonly number[], flag: "bold" | "italic" | "underline" | "strikethrough") {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section) return;
+    const norm = normalizeVisualRange(range);
+    let allEnabled = true;
+    let cellCount = 0;
+    for (let r = norm.minRow; r <= norm.maxRow; r += 1) {
+      for (let c = norm.minCol; c <= norm.maxCol; c += 1) {
+        const colIndex = visibleColIndexes[c];
+        if (colIndex === undefined) continue;
+        cellCount += 1;
+        if (!readSectionVisualCellStyle(section, r, colIndex)?.[flag]) {
+          allEnabled = false;
+          break;
+        }
+      }
+      if (!allEnabled) break;
+    }
+    if (cellCount === 0) return;
+    applyStyleToRange(sessionId, sectionId, range, visibleColIndexes, { [flag]: !allEnabled });
+  }
+
+  function clearFormattingInRange(sessionId: string, sectionId: string, range: TestSheetVisualRange, visibleColIndexes: readonly number[]) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section) return;
+    const norm = normalizeVisualRange(range);
+    pushUndoSnapshot(section);
+    for (let r = norm.minRow; r <= norm.maxRow; r += 1) {
+      for (let c = norm.minCol; c <= norm.maxCol; c += 1) {
+        const colIndex = visibleColIndexes[c];
+        if (colIndex === undefined) continue;
+        mutateVisualCellStyle(section, r, colIndex, undefined);
+      }
+    }
+  }
+
+  async function executeSingleStatement(connectionId: string, database: string, sql: string, schema: string | undefined, catalog: string | undefined, timeoutSecs: number, maxRows: number | undefined): Promise<QueryResult> {
+    const results = await api.executeMulti(connectionId, database, sql, schema, uuid(), {
+      maxRows,
+      catalog,
+      timeoutSecs,
+    });
+    const firstTabular = results.find((item) => item.columns.length > 0 && !item.server_message);
+    return firstTabular ?? results[results.length - 1] ?? { columns: [], rows: [], affected_rows: 0, execution_time_ms: 0 };
+  }
+
+  async function exportFromQueryTab(sourceTabId: string, sqlOverride?: string): Promise<TestSheetSession | null> {
+    const queryStore = useQueryStore();
+    const connectionStore = useConnectionStore();
+    const settingsStore = useSettingsStore();
+
+    const sourceTab = queryStore.tabs.find((tab) => tab.id === sourceTabId);
+    if (!sourceTab || sourceTab.mode !== "query") return null;
+
+    const conn = connectionStore.getConfig(sourceTab.connectionId);
+    if (!conn) return null;
+
+    const sql = (sqlOverride ?? sourceTab.sql).trim();
+    const effectiveDbType = effectiveDatabaseTypeForConnection(conn);
+    const statements = extractTestSheetStatements(sql, effectiveDbType);
+    if (statements.length === 0) return null;
+
+    const existingSessionId = sourceTabToSessionId.value[sourceTabId];
+    const sessionId = existingSessionId && sessions.value[existingSessionId] ? existingSessionId : uuid();
+    const executionDatabase = sourceTab.database || conn.database || "";
+    const executionSchema = connectionQueryExecutionSchema(conn, executionDatabase, sourceTab.schema, false);
+
+    const rawSession: TestSheetSession = {
+      id: sessionId,
+      sourceTabId: sourceTab.id,
+      sourceTitle: sourceTab.title || sourceTab.database || conn.name,
+      connectionId: sourceTab.connectionId,
+      database: executionDatabase,
+      schema: executionSchema,
+      catalog: sourceTab.catalog,
+      databaseType: effectiveDbType,
+      exportedAt: Date.now(),
+      viewMode: "sheet",
+      isExporting: true,
+      isDiffing: false,
+      isImporting: false,
+      sections: [],
+    };
+    sessions.value[sessionId] = rawSession;
+    sourceTabToSessionId.value[sourceTabId] = sessionId;
+    const session = sessions.value[sessionId]!;
+
+    try {
+      queryStore.openTestSheetTab({
+        sessionId,
+        sourceTab,
+        title: `Test Sheet: ${session.sourceTitle}`,
+      });
+
+      const timeoutSecs = queryTimeoutSecsForConnection(conn, settingsStore.editorSettings.globalQueryTimeoutSecs);
+      const maxRows = effectiveQueryResultMaxRows(settingsStore.editorSettings.queryResultMaxRowsEnabled, settingsStore.editorSettings.queryResultMaxRows);
+
+      const builtSections: TestSheetSection[] = [];
+      for (const stmt of statements) {
+        const prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.sql, conn, effectiveDbType, executionDatabase);
+        try {
+          const result = await executeSingleStatement(sourceTab.connectionId, executionDatabase, prepared.executedSql, executionSchema, sourceTab.catalog, timeoutSecs, maxRows);
+          const editability = await prepared.editabilityPromise(result);
+          const baselineRows = cloneRows(result.rows as CellValue[][]);
+          const workingRows = cloneRows(result.rows as CellValue[][]);
+          const title = deriveTestSheetStatementTitle(stmt.sql, stmt.statementIndex, effectiveDbType, result);
+          builtSections.push({
+            id: uuid(),
+            statementIndex: stmt.statementIndex,
+            sql: stmt.sql,
+            executedSql: prepared.executedSql,
+            title,
+            columns: [...result.columns],
+            columnTypes: [...(result.column_types ?? [])],
+            hiddenColumnIndexes: [...(result.hidden_column_indexes ?? [])],
+            baselineRows,
+            workingRows,
+            dirtyRows: {},
+            deletedRows: [],
+            newRows: [],
+            cellStyles: {},
+            newRowStyles: {},
+            columnWidths: {},
+            editability,
+            customKeyColumns: [],
+            error: result.execution_error ? formatError(result.error) : undefined,
+            executionTimeMs: result.execution_time_ms ?? 0,
+            collapsed: false,
+            heightPx: Math.min(340, Math.max(180, 68 + result.rows.length * 30)),
+          });
+        } catch (err) {
+          builtSections.push({
+            id: uuid(),
+            statementIndex: stmt.statementIndex,
+            sql: stmt.sql,
+            executedSql: prepared.executedSql,
+            title: stmt.title,
+            columns: [],
+            columnTypes: [],
+            hiddenColumnIndexes: [],
+            baselineRows: [],
+            workingRows: [],
+            dirtyRows: {},
+            deletedRows: [],
+            newRows: [],
+            cellStyles: {},
+            newRowStyles: {},
+            columnWidths: {},
+            editability: { editable: false, reason: "error", allowInsert: false, allowDelete: false },
+            customKeyColumns: [],
+            error: err instanceof Error ? err.message : String(err),
+            executionTimeMs: 0,
+            collapsed: false,
+            heightPx: 180,
+          });
+        }
+      }
+      session.sections = builtSections;
+      session.exportedAt = Date.now();
+      return session;
+    } finally {
+      session.isExporting = false;
+    }
+  }
+
+  async function diffSession(sessionId: string): Promise<TestSheetSession | null> {
+    const session = sessions.value[sessionId];
+    if (!session || session.isDiffing) return null;
+
+    const queryStore = useQueryStore();
+    const connectionStore = useConnectionStore();
+    const settingsStore = useSettingsStore();
+    const conn = connectionStore.getConfig(session.connectionId);
+    const timeoutSecs = queryTimeoutSecsForConnection(conn, settingsStore.editorSettings.globalQueryTimeoutSecs);
+    const maxRows = effectiveQueryResultMaxRows(settingsStore.editorSettings.queryResultMaxRowsEnabled, settingsStore.editorSettings.queryResultMaxRows);
+
+    queryStore.activateTestSheetTab(sessionId);
+    session.isDiffing = true;
+    try {
+      for (const section of session.sections) {
+        try {
+          const latestResult = await executeSingleStatement(session.connectionId, session.database, section.executedSql || section.sql, session.schema, session.catalog, timeoutSecs, maxRows);
+          if (latestResult.execution_error) {
+            section.diff = {
+              computedAt: Date.now(),
+              latestColumns: section.columns,
+              latestRows: [],
+              matchMode: "row-index",
+              keyColumns: [],
+              addedCount: 0,
+              removedCount: 0,
+              modifiedCount: 0,
+              unchangedCount: 0,
+              rows: [],
+              error: formatError(latestResult.error) || "Diff query execution failed",
+            };
+            continue;
+          }
+          section.diff = computeTestSheetSectionDiff({
+            baselineColumns: section.columns,
+            baselineRows: section.baselineRows,
+            latestColumns: latestResult.columns,
+            latestRows: latestResult.rows as CellValue[][],
+            hiddenColumnIndexes: section.hiddenColumnIndexes,
+            keyColumns: section.editability.tableMeta?.primaryKeys,
+            customKeyColumns: section.customKeyColumns,
+          });
+        } catch (err) {
+          section.diff = {
+            computedAt: Date.now(),
+            latestColumns: section.columns,
+            latestRows: [],
+            matchMode: "row-index",
+            keyColumns: [],
+            addedCount: 0,
+            removedCount: 0,
+            modifiedCount: 0,
+            unchangedCount: 0,
+            rows: [],
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+      session.lastDiffAt = Date.now();
+      session.viewMode = "diff";
+      return session;
+    } finally {
+      session.isDiffing = false;
+    }
+  }
+
+  async function refreshBaseline(sessionId: string, sectionId?: string): Promise<void> {
+    const session = sessions.value[sessionId];
+    if (!session || session.isExporting || session.isDiffing) return;
+
+    const connectionStore = useConnectionStore();
+    const settingsStore = useSettingsStore();
+    const conn = connectionStore.getConfig(session.connectionId);
+    const timeoutSecs = queryTimeoutSecsForConnection(conn, settingsStore.editorSettings.globalQueryTimeoutSecs);
+    const maxRows = effectiveQueryResultMaxRows(settingsStore.editorSettings.queryResultMaxRowsEnabled, settingsStore.editorSettings.queryResultMaxRows);
+
+    const targets = sectionId ? session.sections.filter((sec) => sec.id === sectionId) : session.sections;
+    session.isDiffing = true;
+    try {
+      for (const section of targets) {
+        const latestResult = await executeSingleStatement(session.connectionId, session.database, section.executedSql || section.sql, session.schema, session.catalog, timeoutSecs, maxRows);
+        if (latestResult.execution_error) {
+          throw new Error(formatError(latestResult.error) || `Failed to refresh baseline for ${section.title}`);
+        }
+        section.columns = [...latestResult.columns];
+        section.columnTypes = [...(latestResult.column_types ?? [])];
+        section.hiddenColumnIndexes = [...(latestResult.hidden_column_indexes ?? [])];
+        section.baselineRows = cloneRows(latestResult.rows as CellValue[][]);
+        if (sectionChangeCounts(section).total === 0) {
+          section.workingRows = cloneRows(latestResult.rows as CellValue[][]);
+        }
+        section.diff = computeTestSheetSectionDiff({
+          baselineColumns: section.columns,
+          baselineRows: section.baselineRows,
+          latestColumns: latestResult.columns,
+          latestRows: latestResult.rows as CellValue[][],
+          hiddenColumnIndexes: section.hiddenColumnIndexes,
+          keyColumns: section.editability.tableMeta?.primaryKeys,
+          customKeyColumns: section.customKeyColumns,
+        });
+      }
+      if (!sectionId) {
+        session.exportedAt = Date.now();
+      }
+      session.lastDiffAt = Date.now();
+    } finally {
+      session.isDiffing = false;
+    }
+  }
+
+  async function commitImport(sessionId: string, plan: TestSheetImportPlan): Promise<{ affectedRows: number }> {
+    const session = sessions.value[sessionId];
+    if (!session) throw new Error("Test Sheet session not found.");
+    session.isImporting = true;
+    try {
+      const outcome = await executeTestSheetImportPlan(session, plan);
+      const committedIds = new Set(plan.sections.map((sec) => sec.sectionId));
+      for (const section of session.sections) {
+        if (!committedIds.has(section.id)) continue;
+        // Apply pending cell updates to workingRows.
+        for (const [rowKey, cols] of Object.entries(section.dirtyRows)) {
+          const rowIdx = Number(rowKey);
+          const row = section.workingRows[rowIdx];
+          if (!row) continue;
+          for (const [colKey, value] of Object.entries(cols)) {
+            row[Number(colKey)] = value;
+          }
+        }
+        // Remove deleted rows (descending index order) and keep styles aligned.
+        const deletedSet = new Set(section.deletedRows);
+        const remappedStyles: Record<number, Record<number, TestSheetCellStyle>> = {};
+        const nextWorkingRows: CellValue[][] = [];
+        section.workingRows.forEach((row, idx) => {
+          if (!deletedSet.has(idx)) {
+            const newIdx = nextWorkingRows.length;
+            nextWorkingRows.push(row);
+            if (section.cellStyles[idx]) {
+              remappedStyles[newIdx] = section.cellStyles[idx];
+            }
+          }
+        });
+        section.workingRows = nextWorkingRows;
+        // Append inserted rows and their styles to workingRows.
+        section.newRows.forEach((row, idx) => {
+          const newIdx = section.workingRows.length;
+          section.workingRows.push([...row]);
+          if (section.newRowStyles[idx]) {
+            remappedStyles[newIdx] = section.newRowStyles[idx];
+          }
+        });
+        section.cellStyles = remappedStyles;
+        // Clear pending edits while keeping baselineRows intact as requested.
+        section.dirtyRows = {};
+        section.deletedRows = [];
+        section.newRows = [];
+        section.newRowStyles = {};
+        delete sectionHistory.value[section.id];
+      }
+      session.lastImportAt = Date.now();
+      return outcome;
+    } finally {
+      session.isImporting = false;
+    }
+  }
+
+  function closeSession(sessionId: string | undefined) {
+    if (!sessionId) return;
+    const session = sessions.value[sessionId];
+    if (session) {
+      for (const sec of session.sections) {
+        delete sectionHistory.value[sec.id];
+      }
+      if (sourceTabToSessionId.value[session.sourceTabId] === sessionId) {
+        delete sourceTabToSessionId.value[session.sourceTabId];
+      }
+    }
+    clearActiveSelection(sessionId);
+    delete sessions.value[sessionId];
+  }
+
+  return {
+    sessions,
+    sourceTabToSessionId,
+    activeSelection,
+    getSession,
+    getSessionForSourceTab,
+    getTotalDirtyCountForSourceTab,
+    setActiveSelection,
+    clearActiveSelection,
+    getSelectionForSection,
+    sectionVisibleColIndexes,
+    canUndo,
+    canRedo,
+    undoSection,
+    redoSection,
+    setViewMode,
+    toggleSectionCollapsed,
+    setAllSectionsCollapsed,
+    setSectionHeight,
+    setColumnWidth,
+    setSectionCustomKeyColumns,
+    setCellValue,
+    addNewRow,
+    updateNewRowCell,
+    removeNewRow,
+    toggleDeleteRow,
+    deleteRowsInVisualRange,
+    revertSectionChanges,
+    pasteMatrix,
+    clearRangeValues,
+    fillDownRange,
+    fillRangeFromSource,
+    applyStyleToRange,
+    toggleStyleFlagOnRange,
+    clearFormattingInRange,
+    exportFromQueryTab,
+    diffSession,
+    refreshBaseline,
+    commitImport,
+    closeSession,
+  };
+});

@@ -34,6 +34,9 @@ import {
   UserRound,
   Copy,
   MessageSquareText,
+  FileSpreadsheet,
+  Upload,
+  GitCompareArrows,
 } from "@lucide/vue";
 import { supportsInsertValueHints } from "@/lib/sql/insertValueHints";
 import { Button } from "@/components/ui/button";
@@ -50,6 +53,7 @@ import ProductionContextBadge from "@/components/common/ProductionContextBadge.v
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useQueryStore } from "@/stores/queryStore";
 import { useSettingsStore } from "@/stores/settingsStore";
+import { useTestSheetStore } from "@/stores/testSheetStore";
 import { catalogDatabaseOptionsKey, databaseAfterCatalogChange, normalizedQueryTabCatalog, queryCatalogSelectorVisible, selectedQueryCatalogName, useDatabaseOptions } from "@/composables/useDatabaseOptions";
 import { useSchemaOptions } from "@/composables/useSchemaOptions";
 import { connectionIconType } from "@/lib/connection/connectionPresentation";
@@ -129,6 +133,9 @@ const emit = defineEmits<{
   importResultArchive: [];
   pasteSqlInCondition: [];
   multiExecute: [];
+  testSheetExport: [];
+  testSheetImport: [];
+  testSheetDiff: [];
   changeConnection: [connectionId: string];
   changeCatalog: [catalog: string | undefined, database: string];
   changeDatabase: [database: string];
@@ -149,6 +156,10 @@ const { toast } = useToast();
 const connectionStore = useConnectionStore();
 const queryStore = useQueryStore();
 const settingsStore = useSettingsStore();
+const testSheetStore = useTestSheetStore();
+const testSheetSession = computed(() => testSheetStore.getSessionForSourceTab(props.activeTab.id));
+const testSheetDirtyCount = computed(() => testSheetStore.getTotalDirtyCountForSourceTab(props.activeTab.id));
+const showTestSheetButtons = computed(() => toolbarTier.value < 1);
 const showMongoSqlToggle = computed(() => props.activeConnection?.db_type === "mongodb" && props.activeTab.mode === "query");
 const mongoQueryLanguage = computed(() => props.activeTab.mongoQueryLanguage ?? "shell");
 
@@ -1026,6 +1037,18 @@ defineExpose({
             <span class="font-bold" style="font-size: 9px">A</span>
             {{ explainAnalyzeTooltip }}
           </DropdownMenuCheckboxItem>
+          <DropdownMenuItem :disabled="activeTab.isExecuting || activeTab.isCancelling || !hasSqlText || !activeConnection || testSheetSession?.isExporting" @select="emit('testSheetExport')">
+            <FileSpreadsheet class="h-3.5 w-3.5" />
+            {{ t("testSheet.exportButton") }}
+          </DropdownMenuItem>
+          <DropdownMenuItem :disabled="!testSheetSession || testSheetDirtyCount === 0 || testSheetSession.isImporting || testSheetSession.isExporting" @select="emit('testSheetImport')">
+            <Upload class="h-3.5 w-3.5" />
+            {{ t("testSheet.importButton") }}
+          </DropdownMenuItem>
+          <DropdownMenuItem :disabled="!testSheetSession || testSheetSession.isDiffing || testSheetSession.isExporting" @select="emit('testSheetDiff')">
+            <GitCompareArrows class="h-3.5 w-3.5" />
+            {{ t("testSheet.diffButton") }}
+          </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
       <div v-if="supportsTransaction" class="ml-1 flex items-center gap-0.5 border-l border-border/60 pl-1" role="group" :aria-label="transactionTooltip">
@@ -1076,6 +1099,60 @@ defineExpose({
             </Button>
           </TooltipTrigger>
           <TooltipContent>{{ t("toolbar.rollback") }}</TooltipContent>
+        </Tooltip>
+      </div>
+      <div v-if="showTestSheetButtons" class="ml-1 flex items-center gap-0.5 border-l border-border/60 pl-1" role="group" :aria-label="t('testSheet.title')">
+        <Tooltip>
+          <TooltipTrigger as-child>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="h-6 gap-1 px-1.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-500/10 hover:text-emerald-800 dark:text-emerald-300 dark:hover:text-emerald-200"
+              :disabled="activeTab.isExecuting || activeTab.isCancelling || activeTab.isExplaining || !hasSqlText || !activeConnection || testSheetSession?.isExporting"
+              :aria-label="t('testSheet.exportButton')"
+              @click="emit('testSheetExport')"
+            >
+              <Loader2 v-if="testSheetSession?.isExporting" class="h-3 w-3 animate-spin" />
+              <FileSpreadsheet v-else class="h-3.5 w-3.5" />
+              <span>{{ t("testSheet.exportButton") }}</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{{ t("testSheet.exportTooltip") }}</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger as-child>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="h-6 gap-1 px-1.5 text-[11px] font-medium text-sky-700 hover:bg-sky-500/10 hover:text-sky-800 dark:text-sky-300 dark:hover:text-sky-200"
+              :disabled="!testSheetSession || testSheetDirtyCount === 0 || testSheetSession.isImporting || testSheetSession.isExporting"
+              :aria-label="t('testSheet.importButton')"
+              @click="emit('testSheetImport')"
+            >
+              <Loader2 v-if="testSheetSession?.isImporting" class="h-3 w-3 animate-spin" />
+              <Upload v-else class="h-3.5 w-3.5" />
+              <span>{{ t("testSheet.importButton") }}</span>
+              <span v-if="testSheetDirtyCount > 0" class="rounded bg-sky-500/20 px-1 text-[10px] font-semibold tabular-nums">{{ testSheetDirtyCount }}</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{{ t("testSheet.importTooltip") }}</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger as-child>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="h-6 gap-1 px-1.5 text-[11px] font-medium text-violet-700 hover:bg-violet-500/10 hover:text-violet-800 dark:text-violet-300 dark:hover:text-violet-200"
+              :disabled="!testSheetSession || testSheetSession.isDiffing || testSheetSession.isExporting"
+              :aria-label="t('testSheet.diffButton')"
+              @click="emit('testSheetDiff')"
+            >
+              <Loader2 v-if="testSheetSession?.isDiffing" class="h-3 w-3 animate-spin" />
+              <GitCompareArrows v-else class="h-3.5 w-3.5" />
+              <span>{{ t("testSheet.diffButton") }}</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{{ t("testSheet.diffTooltip") }}</TooltipContent>
         </Tooltip>
       </div>
     </div>

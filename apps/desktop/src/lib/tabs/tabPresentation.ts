@@ -430,6 +430,9 @@ export function tabDisplayTitle(tab: QueryTab, t: Translate): string {
     if (compact) return t("databaseSearch.title");
     return `${t("databaseSearch.title")}@${scope}`;
   }
+  if (tab.mode === "test-sheet") {
+    return tab.title;
+  }
   return tab.title;
 }
 
@@ -852,6 +855,7 @@ export function tabModeLabel(tab: QueryTab, t: Translate): string {
   if (tab.mode === "users") return t("tabs.users");
   if (tab.mode === "dolt-version-control") return t("doltVersionControl.title");
   if (tab.mode === "database-search") return t("databaseSearch.title");
+  if (tab.mode === "test-sheet") return t("testSheet.title");
   return tab.mode;
 }
 
@@ -897,6 +901,7 @@ export function tabIconClass(tab: QueryTab): string {
   if (tab.mode === "mongo") return "text-green-400";
   if (tab.mode === "vector") return "text-cyan-400";
   if (tab.mode === "structure") return "text-blue-500";
+  if (tab.mode === "test-sheet") return "text-emerald-600 dark:text-emerald-400";
   // Match the saved query file icon in the connection sidebar.
   if (tab.mode === "query") return "text-blue-400";
   return "text-blue-600 dark:text-blue-400";

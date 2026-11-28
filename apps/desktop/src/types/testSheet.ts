@@ -1,0 +1,158 @@
+import type { CellValue } from "@/lib/dataGrid/cellValue";
+import type { DataGridSaveGuard, BlobBoundStatement } from "@/lib/backend/tauri";
+import type { DataGridTableMeta } from "@/lib/dataGrid/dataGridSql";
+import type { QueryEditabilityReason } from "@/lib/sql/sqlAnalysis";
+import type { DatabaseType } from "@/types/database";
+
+export type TestSheetViewMode = "sheet" | "diff";
+
+export type TestSheetCellAlign = "left" | "center" | "right";
+
+export interface TestSheetCellStyle {
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strikethrough?: boolean;
+  backgroundColor?: string;
+  textColor?: string;
+  align?: TestSheetCellAlign;
+}
+
+export interface TestSheetVisualCoord {
+  /** 0-based visual row index across workingRows followed by newRows. */
+  visRow: number;
+  /** 0-based visual column index within the visible columns array. */
+  visCol: number;
+}
+
+export interface TestSheetVisualRange {
+  anchor: TestSheetVisualCoord;
+  focus: TestSheetVisualCoord;
+}
+
+export interface TestSheetActiveSelection extends TestSheetVisualRange {
+  sessionId: string;
+  sectionId: string;
+}
+
+export type TestSheetDiffMatchMode = "primary-key" | "custom-key" | "row-index";
+
+export type TestSheetDiffRowKind = "added" | "removed" | "modified" | "unchanged";
+
+export interface TestSheetDiffCellChange {
+  column: string;
+  oldValue: CellValue;
+  newValue: CellValue;
+}
+
+export interface TestSheetDiffRow {
+  kind: TestSheetDiffRowKind;
+  keyLabel: string;
+  baselineRowIndex?: number;
+  latestRowIndex?: number;
+  values: Record<string, CellValue>;
+  changes: Record<string, TestSheetDiffCellChange>;
+}
+
+export interface TestSheetSectionDiff {
+  computedAt: number;
+  latestColumns: string[];
+  latestRows: CellValue[][];
+  matchMode: TestSheetDiffMatchMode;
+  keyColumns: string[];
+  addedCount: number;
+  removedCount: number;
+  modifiedCount: number;
+  unchangedCount: number;
+  rows: TestSheetDiffRow[];
+  error?: string;
+}
+
+export interface TestSheetSectionEditability {
+  editable: boolean;
+  reason?: QueryEditabilityReason | "error" | "no-result" | "unsupported";
+  tableMeta?: DataGridTableMeta;
+  sourceColumns?: Array<string | undefined>;
+  allowInsert: boolean;
+  allowDelete: boolean;
+}
+
+export interface TestSheetSection {
+  id: string;
+  statementIndex: number;
+  sql: string;
+  executedSql: string;
+  title: string;
+  columns: string[];
+  columnTypes: string[];
+  hiddenColumnIndexes: number[];
+  /** Immutable baseline snapshot captured on Export or explicit "Refresh Baseline". */
+  baselineRows: CellValue[][];
+  /** Mutable grid rows reflecting committed Import edits (starts equal to baselineRows). */
+  workingRows: CellValue[][];
+  /** Pending cell edits keyed by workingRows index -> column index -> new value. */
+  dirtyRows: Record<number, Record<number, CellValue>>;
+  /** Pending deleted row indexes inside workingRows. */
+  deletedRows: number[];
+  /** Pending inserted rows appended after workingRows. */
+  newRows: CellValue[][];
+  /** Visual formatting styles for existing rows (workingRowIndex -> colIndex -> style). */
+  cellStyles: Record<number, Record<number, TestSheetCellStyle>>;
+  /** Visual formatting styles for inserted draft rows (newRowIndex -> colIndex -> style). */
+  newRowStyles: Record<number, Record<number, TestSheetCellStyle>>;
+  /** User-resized column widths keyed by raw column index. */
+  columnWidths: Record<number, number>;
+  editability: TestSheetSectionEditability;
+  customKeyColumns: string[];
+  diff?: TestSheetSectionDiff;
+  error?: string;
+  executionTimeMs: number;
+  collapsed: boolean;
+  heightPx: number;
+}
+
+export interface TestSheetSession {
+  id: string;
+  sourceTabId: string;
+  sourceTitle: string;
+  connectionId: string;
+  database: string;
+  schema?: string;
+  catalog?: string;
+  databaseType?: DatabaseType;
+  exportedAt: number;
+  lastDiffAt?: number;
+  lastImportAt?: number;
+  viewMode: TestSheetViewMode;
+  isExporting: boolean;
+  isDiffing: boolean;
+  isImporting: boolean;
+  sections: TestSheetSection[];
+}
+
+export interface TestSheetSectionChangeCounts {
+  updates: number;
+  inserts: number;
+  deletes: number;
+  total: number;
+}
+
+export interface TestSheetImportSectionPlan {
+  sectionId: string;
+  title: string;
+  tableName: string;
+  schema?: string;
+  counts: TestSheetSectionChangeCounts;
+  statements: string[];
+  rollbackStatements: string[];
+  keylessGuards: DataGridSaveGuard[];
+  boundStatements?: BlobBoundStatement[];
+  executionSchema?: string;
+  validationError?: string;
+}
+
+export interface TestSheetImportPlan {
+  sections: TestSheetImportSectionPlan[];
+  totalStatements: number;
+  hasValidationError: boolean;
+}
