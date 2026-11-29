@@ -7294,9 +7294,7 @@ pub async fn execute_upsert_in_transaction(
     let pool_database = query_pool_database(database, catalog);
     let pool_key = state.get_or_create_pool(connection_id, pool_database).await?;
     let db_type = connection_database_type(state, connection_id).await;
-    check_read_only_for_connection_multi(state, &pool_key, &all_sqls)
-        .await
-        .map_err(QueryExecutionError::into_legacy_string)?;
+    check_read_only_for_connection_multi(state, &pool_key, &all_sqls).await?;
 
     let start = std::time::Instant::now();
     let mysql_catalog_dialect = connection_mysql_catalog_dialect(state, connection_id).await;
@@ -7369,6 +7367,22 @@ async fn exec_upsert_tx_pg(
         .map_err(|e| format!("SET search_path failed: {e}"))?;
     }
 
+    let encoded_steps = steps
+        .iter()
+        .map(|step| {
+            let primary =
+                step.primary_sql.as_deref().map(|sql| db::postgres::encode_postgres_sql(&client, sql)).transpose()?;
+            let exists =
+                step.exists_sql.as_deref().map(|sql| db::postgres::encode_postgres_sql(&client, sql)).transpose()?;
+            let fallback = step
+                .fallback_insert_sql
+                .as_deref()
+                .map(|sql| db::postgres::encode_postgres_sql(&client, sql))
+                .transpose()?;
+            Ok((primary, exists, fallback))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
     let tx_res: Result<u64, String> = async {
         let tx = tokio::time::timeout(budget.recycle_timeout, client.transaction())
             .await
@@ -7376,10 +7390,9 @@ async fn exec_upsert_tx_pg(
             .map_err(|e| format!("Failed to begin transaction: {e}"))?;
         let mut total_affected: u64 = 0;
 
-        for (i, step) in steps.iter().enumerate() {
+        for (i, (primary_sql, exists_sql, insert_sql)) in encoded_steps.iter().enumerate() {
             let mut handled = false;
-            if let Some(primary_sql) = step.primary_sql.as_deref() {
-                let encoded = db::postgres::encode_postgres_sql(tx.client(), primary_sql).map_err(|e| e.to_string())?;
+            if let Some(encoded) = primary_sql.as_deref() {
                 let mut is_server_error = false;
                 let affected = db::postgres::wait_postgres_operation(
                     tx.client().cancel_token(),
@@ -7387,27 +7400,23 @@ async fn exec_upsert_tx_pg(
                     budget.query_timeout,
                     budget.cancel_timeout,
                     async {
-                        tx.execute(&encoded, &[]).await.map_err(|err| {
+                        tx.execute(encoded, &[]).await.map_err(|err| {
                             is_server_error = err.as_db_error().is_some();
                             err.to_string()
                         })
                     },
                 )
                 .await
-                .map_err(|e| {
-                    postgres_transaction_statement_error(i + 1, &e, primary_sql, is_server_error).to_string()
-                })?;
+                .map_err(|e| postgres_transaction_statement_error(i + 1, &e, encoded, is_server_error).to_string())?;
                 total_affected += affected;
-                if step.fallback_insert_sql.is_none() || affected > 0 {
+                if insert_sql.is_none() || affected > 0 {
                     handled = true;
                 }
             }
             if !handled {
-                if let Some(insert_sql) = step.fallback_insert_sql.as_deref() {
-                    let exists = if let Some(exists_sql) = step.exists_sql.as_deref() {
-                        let encoded =
-                            db::postgres::encode_postgres_sql(tx.client(), exists_sql).map_err(|e| e.to_string())?;
-                        tx.query_opt(&encoded, &[])
+                if let Some(encoded_insert) = insert_sql.as_deref() {
+                    let exists = if let Some(encoded_exists) = exists_sql.as_deref() {
+                        tx.query_opt(encoded_exists, &[])
                             .await
                             .map_err(|e| format!("Statement {} check failed: {e}", i + 1))?
                             .is_some()
@@ -7415,8 +7424,6 @@ async fn exec_upsert_tx_pg(
                         false
                     };
                     if !exists {
-                        let encoded =
-                            db::postgres::encode_postgres_sql(tx.client(), insert_sql).map_err(|e| e.to_string())?;
                         let mut is_server_error = false;
                         let affected = db::postgres::wait_postgres_operation(
                             tx.client().cancel_token(),
@@ -7424,7 +7431,7 @@ async fn exec_upsert_tx_pg(
                             budget.query_timeout,
                             budget.cancel_timeout,
                             async {
-                                tx.execute(&encoded, &[]).await.map_err(|err| {
+                                tx.execute(encoded_insert, &[]).await.map_err(|err| {
                                     is_server_error = err.as_db_error().is_some();
                                     err.to_string()
                                 })
@@ -7432,7 +7439,7 @@ async fn exec_upsert_tx_pg(
                         )
                         .await
                         .map_err(|e| {
-                            postgres_transaction_statement_error(i + 1, &e, insert_sql, is_server_error).to_string()
+                            postgres_transaction_statement_error(i + 1, &e, encoded_insert, is_server_error).to_string()
                         })?;
                         total_affected += affected;
                     }
@@ -7458,11 +7465,7 @@ async fn exec_upsert_tx_pg(
     }
 
     let total_affected = tx_res?;
-    Ok(db::QueryResult {
-        affected_rows: total_affected,
-        execution_time_ms: start.elapsed().as_millis(),
-        ..empty_query_result(total_affected)
-    })
+    Ok(db::QueryResult { affected_rows: total_affected, ..empty_query_result(start.elapsed().as_millis()) })
 }
 
 async fn exec_upsert_tx_mysql(
@@ -7560,11 +7563,7 @@ async fn exec_upsert_tx_mysql(
         }
     }
     mysql_query_drop_with_timeout(&mut conn, "COMMIT", budget.cleanup_timeout, "COMMIT failed").await?;
-    Ok(db::QueryResult {
-        affected_rows: total_affected,
-        execution_time_ms: start.elapsed().as_millis(),
-        ..empty_query_result(total_affected)
-    })
+    Ok(db::QueryResult { affected_rows: total_affected, ..empty_query_result(start.elapsed().as_millis()) })
 }
 
 async fn exec_upsert_tx_sqlite(
@@ -7702,11 +7701,7 @@ async fn exec_upsert_tx_sqlite(
             match run {
                 Ok(total) => {
                     conn.execute_batch("COMMIT").map_err(|e| format!("COMMIT failed: {e}"))?;
-                    Ok(db::QueryResult {
-                        affected_rows: total,
-                        execution_time_ms: start.elapsed().as_millis(),
-                        ..empty_query_result(total)
-                    })
+                    Ok(db::QueryResult { affected_rows: total, ..empty_query_result(start.elapsed().as_millis()) })
                 }
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK");
@@ -7858,11 +7853,7 @@ async fn exec_upsert_tx_explicit(
     do_execute(state, pool_key, mysql_dialect, database, "COMMIT", schema, None, QueryExecutionOptions::default())
         .await
         .map_err(|e| format!("COMMIT failed: {e}"))?;
-    Ok(db::QueryResult {
-        affected_rows: total_affected,
-        execution_time_ms: start.elapsed().as_millis(),
-        ..empty_query_result(total_affected)
-    })
+    Ok(db::QueryResult { affected_rows: total_affected, ..empty_query_result(start.elapsed().as_millis()) })
 }
 
 async fn exec_upsert_tx_manual(
@@ -7890,7 +7881,7 @@ async fn exec_upsert_tx_manual(
                 )
                 .await?;
                 if let Some(err_res) = res_list.iter().find(|r| r.execution_error) {
-                    let msg = err_res.error.as_ref().map(|e| e.message.as_str()).unwrap_or("Execution error");
+                    let msg = err_res.error.as_ref().and_then(|e| e.detail()).unwrap_or("Execution error");
                     return Err(query_error_with_omitted_sql_context(
                         &format!("Statement {} failed: {msg}", i + 1),
                         primary_sql,
@@ -7915,7 +7906,7 @@ async fn exec_upsert_tx_manual(
                         )
                         .await?;
                         if let Some(err_res) = check_list.iter().find(|r| r.execution_error) {
-                            let msg = err_res.error.as_ref().map(|e| e.message.as_str()).unwrap_or("Check failed");
+                            let msg = err_res.error.as_ref().and_then(|e| e.detail()).unwrap_or("Check failed");
                             return Err(query_error_with_omitted_sql_context(
                                 &format!("Statement {} check failed: {msg}", i + 1),
                                 exists_sql,
@@ -7936,7 +7927,7 @@ async fn exec_upsert_tx_manual(
                         )
                         .await?;
                         if let Some(err_res) = ins_list.iter().find(|r| r.execution_error) {
-                            let msg = err_res.error.as_ref().map(|e| e.message.as_str()).unwrap_or("Execution error");
+                            let msg = err_res.error.as_ref().and_then(|e| e.detail()).unwrap_or("Execution error");
                             return Err(query_error_with_omitted_sql_context(
                                 &format!("Statement {} failed: {msg}", i + 1),
                                 insert_sql,
@@ -7954,11 +7945,7 @@ async fn exec_upsert_tx_manual(
     match exec_res {
         Ok(total) => {
             commit_manual_transaction(state, &txn_session_id).await?;
-            Ok(db::QueryResult {
-                affected_rows: total,
-                execution_time_ms: start.elapsed().as_millis(),
-                ..empty_query_result(total)
-            })
+            Ok(db::QueryResult { affected_rows: total, ..empty_query_result(start.elapsed().as_millis()) })
         }
         Err(e) => {
             let _ = rollback_manual_transaction(state, &txn_session_id).await;
