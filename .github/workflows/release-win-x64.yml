@@ -1,0 +1,134 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - "win-v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to build and publish (e.g. win-v0.6.77)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    name: Build & Release Windows x64
+    runs-on: windows-2022
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: -C link-arg=/STACK:8388608
+      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Resolve version from tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = "${env:RELEASE_TAG}"
+          $base = $tag -replace '^win-', ''
+          if ($base -notmatch '^v\d+\.\d+\.\d+') {
+            throw "Tag '$tag' must start with 'win-vX.Y.Z' (for example win-v0.6.77)."
+          }
+          $semverTag = ($base -replace '^(v\d+\.\d+\.\d+).*$', '$1')
+          $version = $semverTag.TrimStart('v')
+          node .github/scripts/set-release-version.mjs "$semverTag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./ -> target"
+          shared-key: release-win-x64
+
+      - name: Write unsigned bundle override config
+        shell: pwsh
+        run: |
+          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -LiteralPath "src-tauri/tauri.release-unsigned.conf.json" -Encoding utf8NoBOM
+
+      - name: Build Tauri Windows x64 bundles
+        shell: pwsh
+        env:
+          NODE_OPTIONS: "--max-old-space-size=8192"
+        run: |
+          pnpm tauri build --target x86_64-pc-windows-msvc --config src-tauri/tauri.release-unsigned.conf.json
+
+      - name: Verify Windows executable stack reserve
+        shell: pwsh
+        run: ./.github/scripts/assert-windows-stack-reserve.ps1 -BinaryPath "target/x86_64-pc-windows-msvc/release/dbx.exe"
+
+      - name: Package artifacts
+        id: pkg
+        shell: pwsh
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          $bundleRoot = "target/x86_64-pc-windows-msvc/release/bundle"
+          $outDir = "release-assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $nsis = Get-ChildItem (Join-Path $bundleRoot "nsis") -Filter "*.exe" -File -ErrorAction SilentlyContinue
+          $msi = Get-ChildItem (Join-Path $bundleRoot "msi") -Filter "*.msi" -File -ErrorAction SilentlyContinue
+          if (-not $nsis -and -not $msi) {
+            throw "No NSIS or MSI installer was generated under $bundleRoot"
+          }
+          foreach ($f in @($nsis) + @($msi)) {
+            if ($f) { Copy-Item $f.FullName (Join-Path $outDir $f.Name) -Force }
+          }
+
+          $exePath = "target/x86_64-pc-windows-msvc/release/dbx.exe"
+          $portableDir = Join-Path "portable" "DBX_${version}_x64"
+          $zipPath = Join-Path $outDir "DBX_${version}_x64-portable.zip"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item $exePath (Join-Path $portableDir "DBX.exe") -Force
+          Copy-Item "LICENSE" (Join-Path $portableDir "LICENSE") -Force
+          Copy-Item "README.md" (Join-Path $portableDir "README.md") -Force
+          Set-Content -Path (Join-Path $portableDir "portable.dbx") -Value "" -NoNewline
+          Compress-Archive -Path (Join-Path $portableDir "*") -DestinationPath $zipPath -Force
+
+          Get-ChildItem $outDir -File | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)" | Set-Content -LiteralPath "$($_.FullName).sha256" -Encoding ascii
+          }
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $version = "${{ steps.ver.outputs.version }}"
+          $assets = @(Get-ChildItem "release-assets" -File | ForEach-Object { $_.FullName })
+          $exists = $false
+          gh release view "$tag" --repo "${env:GITHUB_REPOSITORY}" 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+          if ($exists) {
+            gh release upload "$tag" $assets --repo "${env:GITHUB_REPOSITORY}" --clobber
+          } else {
+            gh release create "$tag" $assets `
+              --repo "${env:GITHUB_REPOSITORY}" `
+              --title "DBX ${version} (Windows x64)" `
+              --generate-notes
+          }

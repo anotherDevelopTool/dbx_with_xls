@@ -86,6 +86,8 @@ export interface TestSheetSection {
   columns: string[];
   columnTypes: string[];
   hiddenColumnIndexes: number[];
+  /** Non-PK column indexes hidden by the user in Sheet edit view. */
+  userHiddenColumnIndexes: number[];
   /** Immutable baseline snapshot captured on Export or explicit "Refresh Baseline". */
   baselineRows: CellValue[][];
   /** Mutable grid rows reflecting committed Import edits (starts equal to baselineRows). */

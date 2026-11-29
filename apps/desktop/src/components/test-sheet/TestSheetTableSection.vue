@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { ChevronDown, ChevronRight, Code2, Plus, RotateCcw, Trash2, Undo2 } from "@lucide/vue";
+import { Check, ChevronDown, ChevronRight, Code2, Columns3, KeyRound, Lock, Plus, RotateCcw, Search, Trash2, Undo2 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import CustomContextMenu, { type ContextMenuItem } from "@/components/ui/CustomContextMenu.vue";
 import { useTestSheetStore } from "@/stores/testSheetStore";
 import { parseDataGridClipboard } from "@/lib/dataGrid/dataGridClipboard";
 import { copyToClipboard } from "@/lib/common/clipboard";
 import { displayCellValue, type CellValue } from "@/lib/dataGrid/cellValue";
 import { sectionChangeCounts } from "@/lib/testSheet/testSheetImport";
-import { expandMatrixForRange, isCellInVisualRange, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle, serializeVisualRangeToTsv, testSheetCellStyleToCss, type NormalizedVisualRange } from "@/lib/testSheet/testSheetSelection";
+import { expandMatrixForRange, getSectionPrimaryKeyColumnIndexes, isCellInVisualRange, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle, serializeVisualRangeToTsv, testSheetCellStyleToCss, type NormalizedVisualRange } from "@/lib/testSheet/testSheetSelection";
 import { useToast } from "@/composables/useToast";
 import type { TestSheetSection, TestSheetVisualRange } from "@/types/testSheet";
 
@@ -23,6 +24,8 @@ const { toast } = useToast();
 const testSheetStore = useTestSheetStore();
 
 const showSql = ref(false);
+const columnsPopoverOpen = ref(false);
+const columnSearchQuery = ref("");
 const editingCell = ref<{ visRow: number; colIndex: number } | null>(null);
 const editText = ref("");
 const editorInputRef = ref<HTMLInputElement | null>(null);
@@ -35,21 +38,35 @@ const fillPreviewRange = ref<TestSheetVisualRange | null>(null);
 
 const contextMenuOpen = ref(false);
 const contextMenuPos = ref({ x: 0, y: 0 });
-const contextTarget = ref<{ visRow: number; visCol: number; colIndex: number } | null>(null);
+const contextTarget = ref<{ kind: "cell" | "column"; visRow: number; visCol: number; colIndex: number } | null>(null);
 
 const counts = computed(() => sectionChangeCounts(props.section));
 const deletedSet = computed(() => new Set(props.section.deletedRows));
-const hiddenSet = computed(() => new Set(props.section.hiddenColumnIndexes));
+const backendHiddenSet = computed(() => new Set(props.section.hiddenColumnIndexes));
+const userHiddenSet = computed(() => new Set(props.section.userHiddenColumnIndexes ?? []));
+const pkColumnSet = computed(() => getSectionPrimaryKeyColumnIndexes(props.section));
 
-const visibleColumns = computed(() =>
+const selectableColumns = computed(() =>
   props.section.columns
     .map((name, index) => ({
       name,
       index,
       type: props.section.columnTypes[index] ?? "",
+      isPk: pkColumnSet.value.has(index),
+      isVisible: !userHiddenSet.value.has(index),
     }))
-    .filter((col) => !hiddenSet.value.has(col.index)),
+    .filter((col) => !backendHiddenSet.value.has(col.index)),
 );
+
+const filteredSelectableColumns = computed(() => {
+  const q = columnSearchQuery.value.trim().toLowerCase();
+  if (!q) return selectableColumns.value;
+  return selectableColumns.value.filter((col) => col.name.toLowerCase().includes(q) || col.type.toLowerCase().includes(q));
+});
+
+const visibleColumns = computed(() => selectableColumns.value.filter((col) => col.isVisible));
+const hasUserHiddenColumns = computed(() => (props.section.userHiddenColumnIndexes?.length ?? 0) > 0);
+const hasNonPkColumns = computed(() => selectableColumns.value.some((col) => !col.isPk));
 
 const visibleColIndexes = computed(() => visibleColumns.value.map((col) => col.index));
 const totalVisualRows = computed(() => props.section.workingRows.length + props.section.newRows.length);
@@ -488,7 +505,17 @@ function openCellContextMenu(event: MouseEvent, visRow: number, visCol: number) 
   if (!norm || !isCellInVisualRange(norm, visRow, visCol)) {
     setRange(visRow, visCol, visRow, visCol);
   }
-  contextTarget.value = { visRow, visCol, colIndex: col.index };
+  contextTarget.value = { kind: "cell", visRow, visCol, colIndex: col.index };
+  contextMenuPos.value = { x: event.clientX, y: event.clientY };
+  contextMenuOpen.value = true;
+}
+
+function openColumnContextMenu(event: MouseEvent, colIndex: number, visCol: number) {
+  event.preventDefault();
+  if (totalVisualRows.value > 0) {
+    setRange(0, visCol, totalVisualRows.value - 1, visCol);
+  }
+  contextTarget.value = { kind: "column", visRow: 0, visCol, colIndex };
   contextMenuPos.value = { x: event.clientX, y: event.clientY };
   contextMenuOpen.value = true;
 }
@@ -496,7 +523,46 @@ function openCellContextMenu(event: MouseEvent, visRow: number, visCol: number) 
 const contextMenuItems = computed<ContextMenuItem[]>(() => {
   const target = contextTarget.value;
   const sel = currentSelection.value;
-  if (!target || !sel) return [];
+  if (!target) return [];
+
+  const canHideCol = !pkColumnSet.value.has(target.colIndex);
+  const columnVisibilityItems: ContextMenuItem[] = [
+    ...(canHideCol
+      ? [
+          {
+            label: t("testSheet.contextHideColumn"),
+            action: () => {
+              testSheetStore.toggleSectionColumnVisibility(props.sessionId, props.section.id, target.colIndex);
+            },
+          },
+        ]
+      : []),
+    ...(pkColumnSet.value.size > 0 && hasNonPkColumns.value
+      ? [
+          {
+            label: t("testSheet.columnsPresetOnlyPk"),
+            action: () => {
+              testSheetStore.applySectionColumnPreset(props.sessionId, props.section.id, "only-pk");
+            },
+          },
+        ]
+      : []),
+    ...(hasUserHiddenColumns.value
+      ? [
+          {
+            label: t("testSheet.contextShowAllColumns"),
+            action: () => {
+              testSheetStore.applySectionColumnPreset(props.sessionId, props.section.id, "all");
+            },
+          },
+        ]
+      : []),
+  ];
+
+  if (target.kind === "column") {
+    return columnVisibilityItems;
+  }
+  if (!sel) return columnVisibilityItems;
 
   const editable = props.section.editability.editable;
   const norm = normalizeVisualRange(sel);
@@ -553,6 +619,7 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
         testSheetStore.clearFormattingInRange(props.sessionId, props.section.id, sel, visibleColIndexes.value);
       },
     },
+    ...columnVisibilityItems,
     ...(isExisting && isCellDirty(target.visRow, target.colIndex)
       ? [
           {
@@ -653,6 +720,65 @@ function startResizeHeight(startEvent: PointerEvent) {
         </div>
       </div>
       <div class="flex items-center gap-1">
+        <Popover v-if="selectableColumns.length > 0" v-model:open="columnsPopoverOpen">
+          <PopoverTrigger as-child>
+            <Button variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px]" :class="hasUserHiddenColumns ? 'bg-blue-100/90 text-blue-700 hover:bg-blue-200/80 dark:bg-blue-900/45 dark:text-blue-200' : ''" :title="t('testSheet.columnsTooltip')">
+              <Columns3 class="h-3 w-3" />
+              <span>{{ t("testSheet.columnsButton") }}</span>
+              <span class="rounded bg-muted px-1 text-[10px] tabular-nums" :class="hasUserHiddenColumns ? 'bg-blue-600 text-white dark:bg-blue-400 dark:text-slate-950' : 'text-muted-foreground'"> {{ visibleColumns.length }}/{{ selectableColumns.length }} </span>
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent class="w-72 p-2.5 space-y-2" align="end">
+            <div class="flex items-center gap-1.5 rounded-md border bg-background px-2 py-1">
+              <Search class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <input v-model="columnSearchQuery" type="text" class="w-full bg-transparent text-xs outline-none placeholder:text-muted-foreground" :placeholder="t('testSheet.columnsSearchPlaceholder')" />
+            </div>
+
+            <div class="flex items-center gap-1">
+              <Button variant="outline" size="sm" class="h-6 flex-1 px-1.5 text-[11px]" :disabled="!hasUserHiddenColumns" @click="testSheetStore.applySectionColumnPreset(sessionId, section.id, 'all')">
+                {{ t("testSheet.columnsPresetAll") }}
+              </Button>
+              <Button variant="outline" size="sm" class="h-6 flex-1 px-1.5 text-[11px]" :disabled="pkColumnSet.size === 0 || !hasNonPkColumns" @click="testSheetStore.applySectionColumnPreset(sessionId, section.id, 'only-pk')">
+                {{ t("testSheet.columnsPresetOnlyPk") }}
+              </Button>
+              <Button variant="outline" size="sm" class="h-6 flex-1 px-1.5 text-[11px]" :disabled="!hasNonPkColumns" @click="testSheetStore.applySectionColumnPreset(sessionId, section.id, 'invert')">
+                {{ t("testSheet.columnsPresetInvert") }}
+              </Button>
+            </div>
+
+            <div v-if="pkColumnSet.size > 0" class="flex items-center gap-1 text-[10px] text-muted-foreground">
+              <Lock class="h-3 w-3 text-amber-600 dark:text-amber-400" />
+              <span>{{ t("testSheet.columnsPkLockedHint") }}</span>
+            </div>
+
+            <div class="max-h-60 overflow-y-auto space-y-0.5 pr-0.5">
+              <button
+                v-for="col in filteredSelectableColumns"
+                :key="col.index"
+                type="button"
+                class="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-xs transition-colors"
+                :class="col.isPk ? 'cursor-default bg-muted/40 opacity-90' : 'hover:bg-muted cursor-pointer'"
+                :disabled="col.isPk"
+                @click="!col.isPk && testSheetStore.toggleSectionColumnVisibility(sessionId, section.id, col.index)"
+              >
+                <div class="flex min-w-0 items-center gap-2">
+                  <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-xs border" :class="col.isVisible ? 'border-blue-600 bg-blue-600 text-white dark:border-blue-500 dark:bg-blue-500' : 'border-input bg-background'">
+                    <Check v-if="col.isVisible" class="h-2.5 w-2.5" />
+                  </span>
+                  <KeyRound v-if="col.isPk" class="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span class="truncate font-mono text-[11px]" :class="col.isPk ? 'font-semibold' : ''">{{ col.name }}</span>
+                </div>
+                <div class="flex shrink-0 items-center gap-1">
+                  <span v-if="col.isPk" class="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold text-amber-700 dark:text-amber-300">PK</span>
+                  <span v-if="col.type" class="max-w-[72px] truncate text-[10px] text-muted-foreground">{{ col.type }}</span>
+                </div>
+              </button>
+              <div v-if="filteredSelectableColumns.length === 0" class="py-3 text-center text-[11px] text-muted-foreground">
+                {{ t("testSheet.columnsNoMatch") }}
+              </div>
+            </div>
+          </PopoverContent>
+        </Popover>
         <Button variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px]" @click="showSql = !showSql">
           <Code2 class="h-3 w-3" />
           SQL
@@ -696,9 +822,13 @@ function startResizeHeight(startEvent: PointerEvent) {
                   :class="normalizedSelection && visCol >= normalizedSelection.minCol && visCol <= normalizedSelection.maxCol ? 'bg-primary/10' : ''"
                   :style="getColumnWidthStyle(col.index)"
                   @click="selectEntireColumn($event, visCol)"
+                  @contextmenu="openColumnContextMenu($event, col.index, visCol)"
                 >
                   <div class="flex items-center justify-between gap-2 pr-1">
-                    <span class="truncate">{{ col.name }}</span>
+                    <span class="flex min-w-0 items-center gap-1">
+                      <KeyRound v-if="col.isPk" class="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span class="truncate">{{ col.name }}</span>
+                    </span>
                     <span v-if="col.type" class="text-[10px] font-normal text-muted-foreground/80">{{ col.type }}</span>
                   </div>
                   <div class="absolute top-0 right-0 h-full w-1.5 cursor-col-resize hover:bg-primary/50" @pointerdown="startResizeColumn($event, col.index, ($event.currentTarget as HTMLElement).parentElement)" @click.stop />

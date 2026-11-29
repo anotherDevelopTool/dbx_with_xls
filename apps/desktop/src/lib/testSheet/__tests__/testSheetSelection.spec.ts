@@ -144,5 +144,29 @@ describe("Test Sheet Excel Range Selection, Styling, Fill, and Undo/Redo", () =>
     // Clear formatting strips styles on the selected range
     testSheetStore.clearFormattingInRange(session.id, section.id, range, visibleCols);
     expect(section.cellStyles[0]).toBeUndefined();
+
+    // Non-PK column visibility: PK column (0) stays locked visible; non-PK columns can be toggled & preset
+    testSheetStore.setActiveSelection({
+      sessionId: session.id,
+      sectionId: section.id,
+      anchor: { visRow: 0, visCol: 1 },
+      focus: { visRow: 0, visCol: 1 },
+    });
+    testSheetStore.toggleSectionColumnVisibility(session.id, section.id, 0);
+    expect(testSheetStore.sectionVisibleColIndexes(section)).toEqual([0, 1]);
+
+    testSheetStore.applySectionColumnPreset(session.id, section.id, "only-pk");
+    expect(section.userHiddenColumnIndexes).toEqual([1]);
+    expect(testSheetStore.sectionVisibleColIndexes(section)).toEqual([0]);
+    expect(testSheetStore.activeSelection?.focus.visCol).toBe(0);
+
+    testSheetStore.applySectionColumnPreset(session.id, section.id, "invert");
+    expect(section.userHiddenColumnIndexes).toEqual([]);
+    expect(testSheetStore.sectionVisibleColIndexes(section)).toEqual([0, 1]);
+
+    testSheetStore.toggleSectionColumnVisibility(session.id, section.id, 1);
+    expect(section.userHiddenColumnIndexes).toEqual([1]);
+    testSheetStore.applySectionColumnPreset(session.id, section.id, "all");
+    expect(section.userHiddenColumnIndexes).toEqual([]);
   });
 });

@@ -16,7 +16,7 @@ import { connectionQueryExecutionSchema, connectionUsesDatabaseObjectTreeMode, e
 import { uuid } from "@/lib/common/utils";
 import { cellsEqual, computeTestSheetSectionDiff } from "@/lib/testSheet/testSheetDiff";
 import { executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount } from "@/lib/testSheet/testSheetImport";
-import { mergeTestSheetCellStyle, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle } from "@/lib/testSheet/testSheetSelection";
+import { getSectionPrimaryKeyColumnIndexes, getSectionVisibleColumnIndexes, mergeTestSheetCellStyle, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle } from "@/lib/testSheet/testSheetSelection";
 import { deriveTestSheetStatementTitle, extractTestSheetStatements } from "@/lib/testSheet/testSheetSql";
 import type { ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
 import type { TestSheetActiveSelection, TestSheetCellStyle, TestSheetImportPlan, TestSheetSection, TestSheetSectionEditability, TestSheetSession, TestSheetViewMode, TestSheetVisualRange } from "@/types/testSheet";
@@ -348,13 +348,79 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     return sel;
   }
 
-  function sectionVisibleColIndexes(section: Pick<TestSheetSection, "columns" | "hiddenColumnIndexes">): number[] {
-    const hidden = new Set(section.hiddenColumnIndexes);
-    const indexes: number[] = [];
-    for (let i = 0; i < section.columns.length; i += 1) {
-      if (!hidden.has(i)) indexes.push(i);
+  function sectionVisibleColIndexes(section: Pick<TestSheetSection, "columns" | "hiddenColumnIndexes" | "userHiddenColumnIndexes">): number[] {
+    return getSectionVisibleColumnIndexes(section);
+  }
+
+  function clampActiveSelectionForSection(sessionId: string, section: TestSheetSection) {
+    const sel = getSelectionForSection(sessionId, section.id);
+    if (!sel) return;
+    const visibleCount = getSectionVisibleColumnIndexes(section).length;
+    if (visibleCount === 0) {
+      activeSelection.value = null;
+      return;
     }
-    return indexes;
+    const maxCol = visibleCount - 1;
+    setActiveSelection({
+      sessionId,
+      sectionId: section.id,
+      anchor: { visRow: sel.anchor.visRow, visCol: Math.min(sel.anchor.visCol, maxCol) },
+      focus: { visRow: sel.focus.visRow, visCol: Math.min(sel.focus.visCol, maxCol) },
+    });
+  }
+
+  function setUserHiddenColumns(sessionId: string, section: TestSheetSection, rawHidden: Iterable<number>) {
+    const backendHidden = new Set(section.hiddenColumnIndexes);
+    const pkIndexes = getSectionPrimaryKeyColumnIndexes(section);
+    const next = new Set<number>();
+    for (const idx of rawHidden) {
+      if (idx >= 0 && idx < section.columns.length && !backendHidden.has(idx) && !pkIndexes.has(idx)) {
+        next.add(idx);
+      }
+    }
+    section.userHiddenColumnIndexes = [...next].sort((a, b) => a - b);
+    clampActiveSelectionForSection(sessionId, section);
+  }
+
+  function toggleSectionColumnVisibility(sessionId: string, sectionId: string, colIndex: number) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section) return;
+    const pkIndexes = getSectionPrimaryKeyColumnIndexes(section);
+    if (pkIndexes.has(colIndex) || section.hiddenColumnIndexes.includes(colIndex)) return;
+    const next = new Set(section.userHiddenColumnIndexes);
+    if (next.has(colIndex)) {
+      next.delete(colIndex);
+    } else {
+      next.add(colIndex);
+    }
+    setUserHiddenColumns(sessionId, section, next);
+  }
+
+  function applySectionColumnPreset(sessionId: string, sectionId: string, preset: "all" | "only-pk" | "invert") {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section) return;
+    const backendHidden = new Set(section.hiddenColumnIndexes);
+    const pkIndexes = getSectionPrimaryKeyColumnIndexes(section);
+    if (preset === "all") {
+      setUserHiddenColumns(sessionId, section, []);
+      return;
+    }
+    if (preset === "only-pk") {
+      if (pkIndexes.size === 0) return;
+      const allNonPk: number[] = [];
+      for (let i = 0; i < section.columns.length; i += 1) {
+        if (!backendHidden.has(i) && !pkIndexes.has(i)) allNonPk.push(i);
+      }
+      setUserHiddenColumns(sessionId, section, allNonPk);
+      return;
+    }
+    const currentHidden = new Set(section.userHiddenColumnIndexes);
+    const inverted: number[] = [];
+    for (let i = 0; i < section.columns.length; i += 1) {
+      if (backendHidden.has(i) || pkIndexes.has(i)) continue;
+      if (!currentHidden.has(i)) inverted.push(i);
+    }
+    setUserHiddenColumns(sessionId, section, inverted);
   }
 
   function getSession(sessionId: string | undefined): TestSheetSession | undefined {
@@ -782,6 +848,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       const timeoutSecs = queryTimeoutSecsForConnection(conn, settingsStore.editorSettings.globalQueryTimeoutSecs);
       const maxRows = effectiveQueryResultMaxRows(settingsStore.editorSettings.queryResultMaxRowsEnabled, settingsStore.editorSettings.queryResultMaxRows);
 
+      const previousSections = existingSessionId ? (sessions.value[existingSessionId]?.sections ?? []) : [];
       const builtSections: TestSheetSection[] = [];
       for (const stmt of statements) {
         const prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.sql, conn, effectiveDbType, executionDatabase);
@@ -791,15 +858,19 @@ export const useTestSheetStore = defineStore("testSheet", () => {
           const baselineRows = cloneRows(result.rows as CellValue[][]);
           const workingRows = cloneRows(result.rows as CellValue[][]);
           const title = deriveTestSheetStatementTitle(stmt.sql, stmt.statementIndex, effectiveDbType, result);
-          builtSections.push({
+          const prevSec = previousSections.find((item) => item.statementIndex === stmt.statementIndex && item.title === title);
+          const columns = [...result.columns];
+          const hiddenColumnIndexes = [...(result.hidden_column_indexes ?? [])];
+          const candidateSection: TestSheetSection = {
             id: uuid(),
             statementIndex: stmt.statementIndex,
             sql: stmt.sql,
             executedSql: prepared.executedSql,
             title,
-            columns: [...result.columns],
+            columns,
             columnTypes: [...(result.column_types ?? [])],
-            hiddenColumnIndexes: [...(result.hidden_column_indexes ?? [])],
+            hiddenColumnIndexes,
+            userHiddenColumnIndexes: [],
             baselineRows,
             workingRows,
             dirtyRows: {},
@@ -807,14 +878,20 @@ export const useTestSheetStore = defineStore("testSheet", () => {
             newRows: [],
             cellStyles: {},
             newRowStyles: {},
-            columnWidths: {},
+            columnWidths: prevSec && prevSec.columns.length === columns.length ? { ...prevSec.columnWidths } : {},
             editability,
             customKeyColumns: [],
             error: result.execution_error ? formatError(result.error) : undefined,
             executionTimeMs: result.execution_time_ms ?? 0,
             collapsed: false,
             heightPx: Math.min(340, Math.max(180, 68 + result.rows.length * 30)),
-          });
+          };
+          if (prevSec && prevSec.columns.join("\0") === columns.join("\0") && prevSec.userHiddenColumnIndexes?.length) {
+            const backendHidden = new Set(hiddenColumnIndexes);
+            const pkIndexes = getSectionPrimaryKeyColumnIndexes(candidateSection);
+            candidateSection.userHiddenColumnIndexes = prevSec.userHiddenColumnIndexes.filter((idx) => idx >= 0 && idx < columns.length && !backendHidden.has(idx) && !pkIndexes.has(idx));
+          }
+          builtSections.push(candidateSection);
         } catch (err) {
           builtSections.push({
             id: uuid(),
@@ -825,6 +902,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
             columns: [],
             columnTypes: [],
             hiddenColumnIndexes: [],
+            userHiddenColumnIndexes: [],
             baselineRows: [],
             workingRows: [],
             dirtyRows: {},
@@ -1041,6 +1119,8 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     clearActiveSelection,
     getSelectionForSection,
     sectionVisibleColIndexes,
+    toggleSectionColumnVisibility,
+    applySectionColumnPreset,
     canUndo,
     canRedo,
     undoSection,

@@ -23,6 +23,34 @@ export function isCellInVisualRange(range: NormalizedVisualRange | null, visRow:
   return visRow >= range.minRow && visRow <= range.maxRow && visCol >= range.minCol && visCol <= range.maxCol;
 }
 
+export function getSectionPrimaryKeyColumnIndexes(section: Pick<TestSheetSection, "columns" | "hiddenColumnIndexes" | "editability">): Set<number> {
+  const backendHidden = new Set(section.hiddenColumnIndexes);
+  const pkNames = new Set((section.editability.tableMeta?.primaryKeys ?? []).map((name) => name.toLowerCase()));
+  const result = new Set<number>();
+  if (pkNames.size === 0) return result;
+
+  for (let i = 0; i < section.columns.length; i += 1) {
+    if (backendHidden.has(i)) continue;
+    const canonicalName = section.editability.sourceColumns?.[i] ?? section.columns[i];
+    if (canonicalName && pkNames.has(canonicalName.toLowerCase())) {
+      result.add(i);
+    }
+  }
+  return result;
+}
+
+export function getSectionVisibleColumnIndexes(section: Pick<TestSheetSection, "columns" | "hiddenColumnIndexes" | "userHiddenColumnIndexes">): number[] {
+  const hidden = new Set(section.hiddenColumnIndexes);
+  for (const idx of section.userHiddenColumnIndexes ?? []) {
+    hidden.add(idx);
+  }
+  const indexes: number[] = [];
+  for (let i = 0; i < section.columns.length; i += 1) {
+    if (!hidden.has(i)) indexes.push(i);
+  }
+  return indexes;
+}
+
 export function rangeDimensions(range: NormalizedVisualRange | null): { rows: number; cols: number } {
   if (!range) return { rows: 0, cols: 0 };
   return {

@@ -111,7 +111,7 @@ async function handleReExport() {
       <div class="shrink-0 border-b bg-muted/20 px-4 py-2 space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2 text-xs">
-            <FileSpreadsheet class="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+            <FileSpreadsheet class="h-4 w-4 text-blue-600 dark:text-blue-400" />
             <span class="font-semibold text-foreground">{{ session.sourceTitle }}</span>
             <span class="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
               {{ session.database || "-" }}<template v-if="session.schema">.{{ session.schema }}</template>
@@ -126,33 +126,55 @@ async function handleReExport() {
           </div>
 
           <div class="flex flex-wrap items-center gap-1.5">
-            <div class="flex h-7 items-center rounded-md border bg-muted/50 p-0.5 text-xs">
-              <button type="button" class="h-6 rounded px-2.5 font-medium transition-colors" :class="session.viewMode === 'sheet' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="testSheetStore.setViewMode(session.id, 'sheet')">
+            <div class="flex h-7 items-center rounded-md border border-blue-200/80 bg-blue-50/70 p-0.5 text-xs dark:border-blue-800/50 dark:bg-blue-950/35">
+              <button
+                type="button"
+                class="h-6 rounded px-2.5 font-medium transition-colors"
+                :class="session.viewMode === 'sheet' ? 'bg-blue-600 text-white shadow-xs dark:bg-blue-500' : 'text-blue-700 hover:bg-blue-100/70 dark:text-blue-200 dark:hover:bg-blue-900/40'"
+                @click="testSheetStore.setViewMode(session.id, 'sheet')"
+              >
                 {{ t("testSheet.sheetView") }}
               </button>
-              <button type="button" class="h-6 rounded px-2.5 font-medium transition-colors" :class="session.viewMode === 'diff' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="testSheetStore.setViewMode(session.id, 'diff')">
+              <button
+                type="button"
+                class="h-6 rounded px-2.5 font-medium transition-colors"
+                :class="session.viewMode === 'diff' ? 'bg-blue-600 text-white shadow-xs dark:bg-blue-500' : 'text-blue-700 hover:bg-blue-100/70 dark:text-blue-200 dark:hover:bg-blue-900/40'"
+                @click="testSheetStore.setViewMode(session.id, 'diff')"
+              >
                 {{ t("testSheet.diffView") }}
               </button>
             </div>
 
-            <Button size="sm" variant="default" class="h-7 gap-1.5 px-2.5 text-xs" :disabled="totalChanges === 0 || session.isImporting || session.isExporting" @click="importDialogOpen = true">
+            <Button size="sm" variant="default" class="h-7 gap-1.5 bg-blue-600 px-2.5 text-xs text-white hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600" :disabled="totalChanges === 0 || session.isImporting || session.isExporting" @click="importDialogOpen = true">
               <Upload class="h-3.5 w-3.5" />
-              {{ t("testSheet.importButton") }}
-              <span v-if="totalChanges > 0" class="rounded bg-primary-foreground/20 px-1 text-[10px] tabular-nums">{{ totalChanges }}</span>
+              {{ t("testSheet.workspaceImportButton") }}
+              <span v-if="totalChanges > 0" class="rounded bg-white/20 px-1 text-[10px] tabular-nums">{{ totalChanges }}</span>
             </Button>
 
-            <Button size="sm" variant="outline" class="h-7 gap-1.5 px-2.5 text-xs" :disabled="session.isDiffing || session.isExporting" @click="handleDiff">
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-7 gap-1.5 border-blue-200 bg-blue-50/90 px-2.5 text-xs text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-200 dark:hover:bg-blue-900/60"
+              :disabled="session.isDiffing || session.isExporting"
+              @click="handleDiff"
+            >
               <Loader2 v-if="session.isDiffing" class="h-3.5 w-3.5 animate-spin" />
               <GitCompareArrows v-else class="h-3.5 w-3.5" />
-              {{ t("testSheet.diffButton") }}
+              {{ t("testSheet.workspaceDiffButton") }}
             </Button>
 
-            <Button size="sm" variant="outline" class="h-7 gap-1.5 px-2.5 text-xs" :disabled="session.isDiffing || session.isExporting" @click="handleRefreshBaseline">
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-7 gap-1.5 border-blue-200 bg-blue-50/90 px-2.5 text-xs text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-200 dark:hover:bg-blue-900/60"
+              :disabled="session.isDiffing || session.isExporting"
+              @click="handleRefreshBaseline"
+            >
               <RefreshCw class="h-3.5 w-3.5" />
               {{ t("testSheet.refreshBaseline") }}
             </Button>
 
-            <Button size="sm" variant="ghost" class="h-7 gap-1 px-2 text-xs" :disabled="session.isExporting" @click="handleReExport">
+            <Button size="sm" variant="ghost" class="h-7 gap-1 bg-blue-50/70 px-2 text-xs text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:bg-blue-950/35 dark:text-blue-200 dark:hover:bg-blue-900/50" :disabled="session.isExporting" @click="handleReExport">
               {{ t("testSheet.reExport") }}
             </Button>
 

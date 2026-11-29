@@ -901,7 +901,7 @@ export function tabIconClass(tab: QueryTab): string {
   if (tab.mode === "mongo") return "text-green-400";
   if (tab.mode === "vector") return "text-cyan-400";
   if (tab.mode === "structure") return "text-blue-500";
-  if (tab.mode === "test-sheet") return "text-emerald-600 dark:text-emerald-400";
+  if (tab.mode === "test-sheet") return "text-blue-600 dark:text-blue-400";
   // Match the saved query file icon in the connection sidebar.
   if (tab.mode === "query") return "text-blue-400";
   return "text-blue-600 dark:text-blue-400";
