@@ -2484,6 +2484,16 @@ export async function executeInTransaction(connectionId: string, database: strin
   });
 }
 
+export async function executeUpsertInTransaction(connectionId: string, database: string, steps: DataGridUpsertStep[], schema?: string, catalog?: string): Promise<QueryResult> {
+  return invoke("execute_upsert_in_transaction", {
+    connectionId,
+    database,
+    steps,
+    schema,
+    catalog,
+  });
+}
+
 export async function beginManualTransaction(connectionId: string, database: string, schema?: string, catalog?: string): Promise<string> {
   return invokeBackend("begin_manual_transaction", { connectionId, database, schema, catalog });
 }
@@ -2854,8 +2864,24 @@ export interface DataGridSavePreparation {
   boundStatements?: BlobBoundStatement[];
 }
 
+export interface DataGridUpsertStep {
+  primarySql?: string;
+  existsSql?: string;
+  fallbackInsertSql?: string;
+}
+
+export interface DataGridUpsertPreparation {
+  validationError?: string;
+  steps: DataGridUpsertStep[];
+  executionSchema?: string;
+}
+
 export async function prepareDataGridSave(options: DataGridSaveStatementOptions, driverProfile?: string): Promise<DataGridSavePreparation> {
   return invoke("prepare_data_grid_save", { options, driverProfile });
+}
+
+export async function prepareDataGridUpsertSteps(options: DataGridSaveStatementOptions, driverProfile?: string): Promise<DataGridUpsertPreparation> {
+  return invoke("prepare_data_grid_upsert_steps", { options, driverProfile });
 }
 
 export async function extractDataGridSelection(request: DataGridExtractRequest): Promise<DataGridExtractResult> {

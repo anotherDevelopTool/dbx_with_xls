@@ -453,6 +453,27 @@ pub struct DataGridSavePreparation {
     pub bound_statements: Vec<dbx_types::types::BlobBoundStatement>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataGridUpsertStep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_sql: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exists_sql: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_insert_sql: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataGridUpsertPreparation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation_error: Option<String>,
+    pub steps: Vec<DataGridUpsertStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_schema: Option<String>,
+}
+
 pub fn prepare_data_grid_save(options: DataGridSaveStatementOptions) -> DataGridSavePreparation {
     prepare_data_grid_save_for_driver_profile(options, None)
 }
@@ -508,6 +529,234 @@ pub fn prepare_data_grid_save_for_driver_profile(
         execution_schema: data_grid_save_execution_schema(options.database_type, driver_profile, &options.table_meta),
         keyless_guards,
         bound_statements,
+    }
+}
+
+/// Builds per-row transactional full-sync steps (`DELETE` for deleted rows, and
+/// `UPDATE` -> `exists` check -> fallback `INSERT` for all active screen rows).
+pub fn prepare_data_grid_upsert_steps_for_driver_profile(
+    options: DataGridSaveStatementOptions,
+    driver_profile: Option<&str>,
+) -> DataGridUpsertPreparation {
+    let execution_schema = data_grid_save_execution_schema(options.database_type, driver_profile, &options.table_meta);
+    if !supports_relational_copy_predicates(options.database_type)
+        || uses_iotdb_table_model_save(&options)
+        || options.database_type == Some(DatabaseType::Salesforce)
+    {
+        return DataGridUpsertPreparation {
+            validation_error: Some("Full transactional sync is not supported for this database type.".to_string()),
+            steps: Vec::new(),
+            execution_schema,
+        };
+    }
+
+    let primary_keys = &options.table_meta.primary_keys;
+    if primary_keys.is_empty() {
+        return DataGridUpsertPreparation {
+            validation_error: Some("Full transactional sync requires primary key columns.".to_string()),
+            steps: Vec::new(),
+            execution_schema,
+        };
+    }
+
+    let save_columns = effective_columns(&options);
+    let primary_key_indexes: Vec<Option<usize>> = primary_keys
+        .iter()
+        .map(|primary_key| find_column_index(options.database_type, &save_columns, primary_key))
+        .collect();
+    let missing_pks: Vec<&str> = primary_keys
+        .iter()
+        .zip(&primary_key_indexes)
+        .filter_map(|(pk, idx)| idx.is_none().then_some(pk.as_str()))
+        .collect();
+    if !missing_pks.is_empty() {
+        return DataGridUpsertPreparation {
+            validation_error: Some(format!(
+                "Full transactional sync requires all primary key columns to be present in the result (missing: {}).",
+                missing_pks.join(", ")
+            )),
+            steps: Vec::new(),
+            execution_schema,
+        };
+    }
+    let pk_indexes: Vec<usize> = primary_key_indexes.into_iter().flatten().collect();
+
+    let column_info = options.table_meta.columns.as_deref().unwrap_or(&[]);
+    let schema = crate::sql_dialect::table_data_schema(
+        options.database_type,
+        driver_profile,
+        options.table_meta.schema.as_deref(),
+    );
+    let table = data_grid_save_table_name(&options, schema);
+    let primary_key_set: Vec<String> = primary_keys.iter().map(|pk| normalize_column_name(pk)).collect();
+
+    let mut steps = Vec::new();
+    for row_index in &options.deleted_rows {
+        let Some(row) = options.rows.get(*row_index) else {
+            continue;
+        };
+        if pk_indexes.iter().any(|idx| row.get(*idx).is_none_or(Value::is_null)) {
+            return DataGridUpsertPreparation {
+                validation_error: Some("Cannot delete a row whose primary key is NULL.".to_string()),
+                steps: Vec::new(),
+                execution_schema,
+            };
+        }
+        let predicate = build_primary_key_predicate(
+            options.database_type,
+            primary_keys,
+            &save_columns,
+            row,
+            column_info,
+            options.identifier_quote.as_deref(),
+        );
+        let delete_sql = data_grid_statement(
+            options.database_type,
+            data_grid_delete_sql(options.database_type, &table, &predicate.sql),
+        );
+        steps.push(DataGridUpsertStep {
+            primary_sql: Some(delete_sql),
+            exists_sql: None,
+            fallback_insert_sql: None,
+        });
+    }
+
+    let starrocks = options.database_type == Some(DatabaseType::StarRocks)
+        || (options.database_type == Some(DatabaseType::Mysql)
+            && driver_profile.is_some_and(|profile| profile.eq_ignore_ascii_case("starrocks")));
+
+    for row in &options.new_rows {
+        let insert_pairs: Vec<(&str, &Value)> = save_columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| Some((column.as_deref()?, row.get(index).unwrap_or(&Value::Null))))
+            .filter(|(column, value)| {
+                let info = column_info_for(column_info, column);
+                !info.is_some_and(is_auto_generated_column) || !grid_value_is_empty(value)
+            })
+            .filter(|(column, _)| {
+                !is_grid_insert_omitted_column(
+                    options.database_type,
+                    column_info_for(column_info, column),
+                    Some(column),
+                    false,
+                )
+            })
+            .collect();
+
+        let insert_sql = if insert_pairs.is_empty() {
+            if options.database_type == Some(DatabaseType::Mysql) {
+                data_grid_statement(options.database_type, format!("INSERT INTO {table} () VALUES ()"))
+            } else {
+                data_grid_statement(options.database_type, format!("INSERT INTO {table} DEFAULT VALUES"))
+            }
+        } else {
+            let columns = insert_pairs
+                .iter()
+                .map(|(column, _)| data_grid_identifier(options.database_type, column, options.identifier_quote.as_deref()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let values = insert_pairs
+                .iter()
+                .map(|(column, value)| {
+                    if starrocks && value.is_null() {
+                        let info = column_info_for(column_info, column);
+                        if info.is_some_and(|i| i.is_nullable) {
+                            return "NULL".to_string();
+                        }
+                        return "DEFAULT".to_string();
+                    }
+                    format_grid_save_sql_literal(
+                        value,
+                        options.database_type,
+                        column_info_for(column_info, column),
+                        options.identifier_quote.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            data_grid_statement(
+                options.database_type,
+                if options.database_type == Some(DatabaseType::Transwarp) {
+                    format!("INSERT INTO {table} ({columns}) SELECT {values}")
+                } else {
+                    format!("INSERT INTO {table} ({columns}) VALUES ({values})")
+                },
+            )
+        };
+
+        let has_complete_pk = pk_indexes
+            .iter()
+            .all(|idx| row.get(*idx).is_some_and(|val| !grid_value_is_empty(val)));
+        if !has_complete_pk {
+            steps.push(DataGridUpsertStep {
+                primary_sql: None,
+                exists_sql: None,
+                fallback_insert_sql: Some(insert_sql),
+            });
+            continue;
+        }
+
+        let predicate = build_primary_key_predicate(
+            options.database_type,
+            primary_keys,
+            &save_columns,
+            row,
+            column_info,
+            options.identifier_quote.as_deref(),
+        );
+        let exists_sql = format!("SELECT 1 FROM {table} WHERE {}", predicate.sql);
+
+        let sets = save_columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| {
+                let column = column.as_deref()?;
+                if primary_key_set.contains(&normalize_column_name(column))
+                    || is_grid_update_omitted_column(
+                        options.database_type,
+                        column_info_for(column_info, column),
+                        Some(column),
+                        &primary_key_set,
+                    )
+                {
+                    return None;
+                }
+                let value = row.get(index).unwrap_or(&Value::Null);
+                Some(format!(
+                    "{} = {}",
+                    data_grid_identifier(options.database_type, column, options.identifier_quote.as_deref()),
+                    format_grid_save_sql_literal(
+                        value,
+                        options.database_type,
+                        column_info_for(column_info, column),
+                        options.identifier_quote.as_deref(),
+                    )
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let primary_sql = if sets.is_empty() {
+            None
+        } else {
+            Some(data_grid_statement(
+                options.database_type,
+                data_grid_update_sql(options.database_type, &table, &sets, &predicate.sql),
+            ))
+        };
+
+        steps.push(DataGridUpsertStep {
+            primary_sql,
+            exists_sql: Some(exists_sql),
+            fallback_insert_sql: Some(insert_sql),
+        });
+    }
+
+    DataGridUpsertPreparation {
+        validation_error: None,
+        steps,
+        execution_schema,
     }
 }
 
@@ -14214,5 +14463,86 @@ mod tests {
             spatial_values: None,
         })
         .is_empty());
+    }
+
+    #[test]
+    fn prepare_data_grid_upsert_steps_generates_delete_update_exists_and_insert_fallback() {
+        let table_meta = DataGridTableMeta {
+            catalog: None,
+            database: Some("appdb".to_string()),
+            schema: Some("public".to_string()),
+            table_name: "users".to_string(),
+            primary_keys: vec!["id".to_string()],
+            columns: Some(vec![
+                DataGridColumnInfo {
+                    name: "id".to_string(),
+                    data_type: "int".to_string(),
+                    is_nullable: false,
+                    is_primary_key: true,
+                    column_default: None,
+                    extra: None,
+                    collation: None,
+                },
+                DataGridColumnInfo {
+                    name: "name".to_string(),
+                    data_type: "varchar(64)".to_string(),
+                    is_nullable: false,
+                    is_primary_key: false,
+                    column_default: None,
+                    extra: None,
+                    collation: None,
+                },
+                DataGridColumnInfo {
+                    name: "note".to_string(),
+                    data_type: "varchar(64)".to_string(),
+                    is_nullable: true,
+                    is_primary_key: false,
+                    column_default: None,
+                    extra: None,
+                    collation: None,
+                },
+            ]),
+        };
+
+        let prep = prepare_data_grid_upsert_steps_for_driver_profile(
+            DataGridSaveStatementOptions {
+                database_type: Some(DatabaseType::Postgres),
+                identifier_quote: None,
+                server_version: None,
+                table_meta,
+                columns: vec!["id".to_string(), "name".to_string(), "note".to_string()],
+                source_columns: None,
+                rows: vec![vec![json!(1), json!("Alice"), json!("keep")], vec![json!(9), json!("Del"), json!(null)]],
+                dirty_rows: vec![],
+                deleted_rows: vec![1],
+                new_rows: vec![
+                    vec![json!(1), json!("Alice"), json!(null)],
+                    vec![json!(2), json!("Bob"), json!("new")],
+                ],
+                include_database_name: false,
+            },
+            None,
+        );
+
+        assert!(prep.validation_error.is_none());
+        assert_eq!(prep.steps.len(), 3);
+        assert_eq!(prep.steps[0].primary_sql.as_deref(), Some("DELETE FROM \"public\".\"users\" WHERE \"id\" = 9;"));
+        assert!(prep.steps[0].exists_sql.is_none());
+        assert!(prep.steps[0].fallback_insert_sql.is_none());
+
+        assert_eq!(
+            prep.steps[1].primary_sql.as_deref(),
+            Some("UPDATE \"public\".\"users\" SET \"name\" = 'Alice', \"note\" = NULL WHERE \"id\" = 1;")
+        );
+        assert_eq!(prep.steps[1].exists_sql.as_deref(), Some("SELECT 1 FROM \"public\".\"users\" WHERE \"id\" = 1"));
+        assert_eq!(
+            prep.steps[1].fallback_insert_sql.as_deref(),
+            Some("INSERT INTO \"public\".\"users\" (\"id\", \"name\", \"note\") VALUES (1, 'Alice', NULL);")
+        );
+
+        assert_eq!(
+            prep.steps[2].primary_sql.as_deref(),
+            Some("UPDATE \"public\".\"users\" SET \"name\" = 'Bob', \"note\" = 'new' WHERE \"id\" = 2;")
+        );
     }
 }

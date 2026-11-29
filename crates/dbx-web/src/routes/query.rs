@@ -96,6 +96,16 @@ pub struct ExecuteBatchRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExecuteUpsertTransactionRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub steps: Vec<dbx_core::data_grid_sql::DataGridUpsertStep>,
+    pub schema: Option<String>,
+    pub catalog: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AnalyzeSqlReferencesRequest {
     pub sql: String,
     pub dialect: Option<String>,
@@ -1083,6 +1093,25 @@ pub async fn execute_in_transaction(
     Ok(Json(result))
 }
 
+pub async fn execute_upsert_in_transaction(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<ExecuteUpsertTransactionRequest>,
+) -> Result<Json<dbx_core::db::QueryResult>, AppError> {
+    tracing::debug!(connection_id = %req.connection_id, "execute_upsert_in_transaction");
+    let result = dbx_core::query::execute_upsert_in_transaction(
+        &state.app,
+        &req.connection_id,
+        &req.database,
+        &req.steps,
+        req.schema.as_deref(),
+        req.catalog.as_deref(),
+    )
+    .await
+    .map_err(AppError::from)?;
+
+    Ok(Json(result))
+}
+
 pub async fn execute_script_with_2pc(
     State(state): State<Arc<WebState>>,
     Json(req): Json<ExecuteBatchRequest>,
@@ -1600,6 +1629,15 @@ pub async fn prepare_data_grid_save(
     Json(req): Json<PrepareDataGridSaveRequest>,
 ) -> Json<dbx_core::data_grid_sql::DataGridSavePreparation> {
     Json(dbx_core::data_grid_sql::prepare_data_grid_save_for_driver_profile(req.options, req.driver_profile.as_deref()))
+}
+
+pub async fn prepare_data_grid_upsert_steps(
+    Json(req): Json<PrepareDataGridSaveRequest>,
+) -> Json<dbx_core::data_grid_sql::DataGridUpsertPreparation> {
+    Json(dbx_core::data_grid_sql::prepare_data_grid_upsert_steps_for_driver_profile(
+        req.options,
+        req.driver_profile.as_deref(),
+    ))
 }
 
 #[utoipa::path(

@@ -926,6 +926,7 @@ async fn serve() -> Result<(), String> {
         .route("/query/execute-batch", post(routes::query::execute_batch))
         .route("/query/execute-script", post(routes::query::execute_script))
         .route("/query/execute-in-transaction", post(routes::query::execute_in_transaction))
+        .route("/query/execute-upsert-in-transaction", post(routes::query::execute_upsert_in_transaction))
         .route("/query/execute-script-2pc", post(routes::query::execute_script_with_2pc))
         .route("/query/analyze-sql-references", post(routes::query::analyze_sql_references))
         .route("/query/find-statement-at-cursor", post(routes::query::find_statement_at_cursor))
@@ -1006,6 +1007,7 @@ async fn serve() -> Result<(), String> {
         .route("/query/build-single-column-alter-sql", post(routes::query::build_single_column_alter_sql))
         .route("/query/analyze-editability", post(routes::query::analyze_editable_query_editability))
         .route("/query/prepare-data-grid-save", post(routes::query::prepare_data_grid_save))
+        .route("/query/prepare-data-grid-upsert-steps", post(routes::query::prepare_data_grid_upsert_steps))
         .route("/query/data-grid-extractor-openapi.json", get(openapi_json))
         .route(
             "/query/extract-data-grid-selection",

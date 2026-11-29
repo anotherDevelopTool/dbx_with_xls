@@ -59,24 +59,47 @@ export function rangeDimensions(range: NormalizedVisualRange | null): { rows: nu
   };
 }
 
-export function readSectionVisualCell(section: Pick<TestSheetSection, "workingRows" | "dirtyRows" | "newRows">, visRow: number, colIndex: number): CellValue {
+export interface ResolvedVisualRowTarget {
+  kind: "existing" | "new";
+  index: number;
+}
+
+export function getSectionWorkingRowOrder(section: Pick<TestSheetSection, "workingRows" | "sortedRowOrder">): number[] {
+  const count = section.workingRows.length;
+  if (section.sortedRowOrder && section.sortedRowOrder.length === count) {
+    return section.sortedRowOrder;
+  }
+  return Array.from({ length: count }, (_, idx) => idx);
+}
+
+export function resolveSectionVisualRow(section: Pick<TestSheetSection, "workingRows" | "sortedRowOrder">, visRow: number): ResolvedVisualRowTarget {
   const existingCount = section.workingRows.length;
   if (visRow < existingCount) {
-    const dirty = section.dirtyRows[visRow];
+    const order = section.sortedRowOrder;
+    const canonicalIndex = order && order.length === existingCount ? (order[visRow] ?? visRow) : visRow;
+    return { kind: "existing", index: canonicalIndex };
+  }
+  return { kind: "new", index: visRow - existingCount };
+}
+
+export function readSectionVisualCell(section: Pick<TestSheetSection, "workingRows" | "dirtyRows" | "newRows" | "sortedRowOrder">, visRow: number, colIndex: number): CellValue {
+  const target = resolveSectionVisualRow(section, visRow);
+  if (target.kind === "existing") {
+    const dirty = section.dirtyRows[target.index];
     if (dirty && Object.prototype.hasOwnProperty.call(dirty, colIndex)) {
       return dirty[colIndex] ?? null;
     }
-    return section.workingRows[visRow]?.[colIndex] ?? null;
+    return section.workingRows[target.index]?.[colIndex] ?? null;
   }
-  return section.newRows[visRow - existingCount]?.[colIndex] ?? null;
+  return section.newRows[target.index]?.[colIndex] ?? null;
 }
 
-export function readSectionVisualCellStyle(section: Pick<TestSheetSection, "workingRows" | "cellStyles" | "newRowStyles">, visRow: number, colIndex: number): TestSheetCellStyle | undefined {
-  const existingCount = section.workingRows.length;
-  if (visRow < existingCount) {
-    return section.cellStyles?.[visRow]?.[colIndex];
+export function readSectionVisualCellStyle(section: Pick<TestSheetSection, "workingRows" | "cellStyles" | "newRowStyles" | "sortedRowOrder">, visRow: number, colIndex: number): TestSheetCellStyle | undefined {
+  const target = resolveSectionVisualRow(section, visRow);
+  if (target.kind === "existing") {
+    return section.cellStyles?.[target.index]?.[colIndex];
   }
-  return section.newRowStyles?.[visRow - existingCount]?.[colIndex];
+  return section.newRowStyles?.[target.index]?.[colIndex];
 }
 
 function formatTsvCell(value: CellValue): string {
@@ -88,18 +111,24 @@ function formatTsvCell(value: CellValue): string {
   return str;
 }
 
-export function serializeVisualRangeToTsv(section: Pick<TestSheetSection, "workingRows" | "dirtyRows" | "newRows">, visibleColIndexes: readonly number[], range: NormalizedVisualRange): string {
-  const lines: string[] = [];
+export function extractVisualRangeMatrix(section: Pick<TestSheetSection, "workingRows" | "dirtyRows" | "newRows" | "sortedRowOrder">, visibleColIndexes: readonly number[], range: NormalizedVisualRange): CellValue[][] {
+  const matrix: CellValue[][] = [];
   for (let r = range.minRow; r <= range.maxRow; r += 1) {
-    const rowCells: string[] = [];
+    const rowCells: CellValue[] = [];
     for (let c = range.minCol; c <= range.maxCol; c += 1) {
       const colIndex = visibleColIndexes[c];
       if (colIndex === undefined) continue;
-      rowCells.push(formatTsvCell(readSectionVisualCell(section, r, colIndex)));
+      rowCells.push(readSectionVisualCell(section, r, colIndex));
     }
-    lines.push(rowCells.join("\t"));
+    matrix.push(rowCells);
   }
-  return lines.join("\n");
+  return matrix;
+}
+
+export function serializeVisualRangeToTsv(section: Pick<TestSheetSection, "workingRows" | "dirtyRows" | "newRows" | "sortedRowOrder">, visibleColIndexes: readonly number[], range: NormalizedVisualRange): string {
+  return extractVisualRangeMatrix(section, visibleColIndexes, range)
+    .map((row) => row.map(formatTsvCell).join("\t"))
+    .join("\n");
 }
 
 /**

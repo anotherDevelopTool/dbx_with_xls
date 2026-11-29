@@ -168,5 +168,32 @@ describe("Test Sheet Excel Range Selection, Styling, Fill, and Undo/Redo", () =>
     expect(section.userHiddenColumnIndexes).toEqual([1]);
     testSheetStore.applySectionColumnPreset(session.id, section.id, "all");
     expect(section.userHiddenColumnIndexes).toEqual([]);
+
+    // Trailing blank row behavior: clearRangeValues on blank row is a no-op;
+    // updateNewRowCell or pasteMatrix at workingRows.length + newRows.length appends draft rows.
+    const blankRowIdx = section.workingRows.length + section.newRows.length;
+    expect(testSheetStore.clearRangeValues(session.id, section.id, { anchor: { visRow: blankRowIdx, visCol: 0 }, focus: { visRow: blankRowIdx, visCol: 1 } }, [0, 1])).toBe(0);
+    expect(section.newRows).toHaveLength(0);
+
+    testSheetStore.updateNewRowCell(session.id, section.id, 0, 1, "DRAFT");
+    expect(section.newRows).toEqual([[null, "DRAFT"]]);
+
+    const nextBlankIdx = section.workingRows.length + section.newRows.length;
+    testSheetStore.pasteMatrix(
+      session.id,
+      section.id,
+      nextBlankIdx,
+      0,
+      [
+        [10, "ROW-A"],
+        [11, "ROW-B"],
+      ],
+      [0, 1],
+    );
+    expect(section.newRows).toEqual([
+      [null, "DRAFT"],
+      [10, "ROW-A"],
+      [11, "ROW-B"],
+    ]);
   });
 });

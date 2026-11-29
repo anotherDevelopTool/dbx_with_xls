@@ -1984,6 +1984,16 @@ export async function executeInTransaction(connectionId: string, database: strin
   });
 }
 
+export async function executeUpsertInTransaction(connectionId: string, database: string, steps: import("./tauri").DataGridUpsertStep[], schema?: string, catalog?: string): Promise<QueryResult> {
+  return post("/api/query/execute-upsert-in-transaction", {
+    connectionId,
+    database,
+    steps,
+    schema,
+    catalog,
+  });
+}
+
 export async function beginManualTransaction(_connectionId: string, _database: string, _schema?: string, _catalog?: string): Promise<string> {
   throw new Error("Manual transaction management is only available in the desktop app.");
 }
@@ -2332,6 +2342,10 @@ export async function analyzeEditableQueryEditability(sql: string): Promise<Quer
 
 export async function prepareDataGridSave(options: DataGridSaveStatementOptions, driverProfile?: string): Promise<DataGridSavePreparation> {
   return post("/api/query/prepare-data-grid-save", { options, driverProfile });
+}
+
+export async function prepareDataGridUpsertSteps(options: DataGridSaveStatementOptions, driverProfile?: string): Promise<import("./tauri").DataGridUpsertPreparation> {
+  return post("/api/query/prepare-data-grid-upsert-steps", { options, driverProfile });
 }
 
 export async function extractDataGridSelection(request: DataGridExtractRequest): Promise<DataGridExtractResult> {

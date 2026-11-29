@@ -678,6 +678,26 @@ pub async fn execute_in_transaction(
     .await
 }
 
+#[tauri::command]
+pub async fn execute_upsert_in_transaction(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    database: String,
+    steps: Vec<dbx_core::data_grid_sql::DataGridUpsertStep>,
+    schema: Option<String>,
+    catalog: Option<String>,
+) -> Result<db::QueryResult, String> {
+    dbx_core::query::execute_upsert_in_transaction(
+        &state,
+        &connection_id,
+        &database,
+        &steps,
+        schema.as_deref(),
+        catalog.as_deref(),
+    )
+    .await
+}
+
 /// Schema Diff deploy entrypoint (legacy command name kept for API compatibility).
 ///
 /// Executes as one single-connection transaction via [`execute_schema_diff_deploy`].
@@ -1227,6 +1247,14 @@ pub fn prepare_data_grid_save(
     driver_profile: Option<String>,
 ) -> Result<dbx_core::data_grid_sql::DataGridSavePreparation, String> {
     Ok(dbx_core::data_grid_sql::prepare_data_grid_save_for_driver_profile(options, driver_profile.as_deref()))
+}
+
+#[tauri::command]
+pub fn prepare_data_grid_upsert_steps(
+    options: dbx_core::data_grid_sql::DataGridSaveStatementOptions,
+    driver_profile: Option<String>,
+) -> Result<dbx_core::data_grid_sql::DataGridUpsertPreparation, String> {
+    Ok(dbx_core::data_grid_sql::prepare_data_grid_upsert_steps_for_driver_profile(options, driver_profile.as_deref()))
 }
 
 #[tauri::command]

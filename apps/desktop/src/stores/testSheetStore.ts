@@ -6,19 +6,35 @@ import { useQueryStore } from "@/stores/queryStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { formatError } from "@/lib/backend/errorUtils";
 import type { CellValue } from "@/lib/dataGrid/cellValue";
+import { formatMetadataColumnTypeLabel } from "@/lib/dataGrid/dataGridColumnType";
+import { sortDataGridRowIndexes, type DataGridSortDirection } from "@/lib/dataGrid/dataGridSort";
 import type { DataGridTableMeta } from "@/lib/dataGrid/dataGridSql";
-import { loadTableMetadata } from "@/lib/metadata/tableMetadataCache";
-import { allEditableColumnsWriteable, allPrimaryKeysPresent, foldUnquotedPostgresMetadataIdentifier, resolveMetadataColumnName, sourceColumnsForResult, type EditableQueryInfo, type EditableQuerySource } from "@/lib/sql/sqlAnalysis";
+import { loadTableColumns, loadTableMetadata } from "@/lib/metadata/tableMetadataCache";
+import {
+  allEditableColumnsWriteable,
+  allPrimaryKeysPresent,
+  analyzeQueryDisplayStructure,
+  analyzeSelectStructureForDisplay,
+  flattenSimpleDerivedTablesForDisplay,
+  foldUnquotedPostgresMetadataIdentifier,
+  hasUnparsedQuerySource,
+  resolveMetadataColumnName,
+  resolveSourceColumnsByOrdinal,
+  sourceColumnsForResult,
+  type EditableQueryInfo,
+  type EditableQuerySource,
+  type QueryDisplayStructure,
+} from "@/lib/sql/sqlAnalysis";
 import { buildQueryWithHiddenPrimaryKeys } from "@/lib/sql/editableQueryHiddenKeys";
 import { queryTimeoutSecsForConnection } from "@/lib/sql/queryTimeout";
 import { effectiveQueryResultMaxRows } from "@/lib/dataGrid/queryResultRowLimit";
 import { connectionQueryExecutionSchema, connectionUsesDatabaseObjectTreeMode, effectiveDatabaseTypeForConnection, metadataSchemaForConnection } from "@/lib/database/jdbcDialect";
 import { uuid } from "@/lib/common/utils";
 import { cellsEqual, computeTestSheetSectionDiff } from "@/lib/testSheet/testSheetDiff";
-import { executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount } from "@/lib/testSheet/testSheetImport";
-import { getSectionPrimaryKeyColumnIndexes, getSectionVisibleColumnIndexes, mergeTestSheetCellStyle, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle } from "@/lib/testSheet/testSheetSelection";
+import { executeTestSheetFullSyncPlan, executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount } from "@/lib/testSheet/testSheetImport";
+import { getSectionPrimaryKeyColumnIndexes, getSectionVisibleColumnIndexes, mergeTestSheetCellStyle, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle, resolveSectionVisualRow } from "@/lib/testSheet/testSheetSelection";
 import { deriveTestSheetStatementTitle, extractTestSheetStatements } from "@/lib/testSheet/testSheetSql";
-import type { ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
+import type { ColumnInfo, ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
 import type { TestSheetActiveSelection, TestSheetCellStyle, TestSheetImportPlan, TestSheetSection, TestSheetSectionEditability, TestSheetSession, TestSheetViewMode, TestSheetVisualRange } from "@/types/testSheet";
 
 function cloneRows(rows: readonly CellValue[][]): CellValue[][] {
@@ -125,6 +141,147 @@ function resolveSectionMetadataTarget(sourceTab: Pick<QueryTab, "connectionId" |
   };
 }
 
+interface LoadedDisplaySource {
+  source: EditableQuerySource;
+  columns: readonly ColumnInfo[];
+  tableMeta?: DataGridTableMeta;
+}
+
+function buildOrdinalDisplayMetadataFromSources(
+  dbType: string,
+  analysis: EditableQueryInfo,
+  resultColumns: readonly string[],
+  loadedSources: readonly LoadedDisplaySource[],
+  derivedOutputColumns?: ReadonlyMap<string, string[]>,
+): {
+  comments: Array<string | undefined>;
+  typeLabels: Array<string | undefined>;
+  sourceColumns: Array<string | undefined>;
+} {
+  const tableSources = loadedSources.map((loaded) => {
+    const derived = derivedOutputColumns?.get(loaded.source.tableName);
+    return {
+      source: loaded.source,
+      columns: derived ? derived.map((name) => ({ name })) : loaded.columns,
+    };
+  });
+  const refs = resolveSourceColumnsByOrdinal(dbType, analysis, tableSources, resultColumns.length);
+  const singleSource = loadedSources.length === 1 ? loadedSources[0] : undefined;
+  const comments: Array<string | undefined> = [];
+  const typeLabels: Array<string | undefined> = [];
+  const sourceColumns: Array<string | undefined> = [];
+
+  for (let i = 0; i < resultColumns.length; i += 1) {
+    const ref = refs[i];
+    const matchedSource = ref ? loadedSources.find((entry) => entry.source.key === ref.sourceKey) : undefined;
+    let column = ref ? matchedSource?.columns.find((candidate) => candidate.name === ref.sourceColumn) : undefined;
+    if (!ref && singleSource) {
+      const projection = !analysis.selectStar && analysis.columns.length === resultColumns.length ? analysis.columns[i] : undefined;
+      const candidateName = projection?.sourceName ?? resultColumns[i]?.trim();
+      if (candidateName) {
+        const lower = candidateName.toLowerCase();
+        const matches = singleSource.columns.filter((col) => col.name.toLowerCase() === lower);
+        if (matches.length === 1) column = matches[0];
+      }
+    }
+    sourceColumns.push(column?.name ?? ref?.sourceColumn);
+    comments.push(column?.comment?.trim() || undefined);
+    typeLabels.push(
+      column
+        ? formatMetadataColumnTypeLabel({
+            dataType: column.data_type,
+            characterMaximumLength: column.character_maximum_length,
+            numericPrecision: column.numeric_precision,
+            numericScale: column.numeric_scale,
+          }) || undefined
+        : undefined,
+    );
+  }
+
+  return { comments, typeLabels, sourceColumns };
+}
+
+async function resolveDisplayMetadataFromSql(
+  sourceTab: Pick<QueryTab, "connectionId" | "database" | "schema" | "catalog">,
+  sql: string,
+  conn: ConnectionConfig | undefined,
+  effectiveDbType: DatabaseType,
+  executionDatabase: string,
+): Promise<{
+  tableMeta?: DataGridTableMeta;
+  resolveForResult: (result: QueryResult) => {
+    columnComments?: Array<string | undefined>;
+    columnTypeLabels?: Array<string | undefined>;
+    sourceColumns?: Array<string | undefined>;
+  };
+} | null> {
+  const flattened = flattenSimpleDerivedTablesForDisplay(sql);
+  if (hasUnparsedQuerySource(flattened) && !analyzeQueryDisplayStructure(flattened)) return null;
+  let analysis = analyzeSelectStructureForDisplay(flattened);
+  let displayStructure: QueryDisplayStructure | undefined;
+  if (!analysis) {
+    displayStructure = analyzeQueryDisplayStructure(flattened) ?? undefined;
+    if (!displayStructure) return null;
+    analysis = displayStructure.analysis;
+  }
+  const sources = editableSourcesFromAnalysis(analysis);
+  if (!sources.length) return null;
+
+  const loadedSources: LoadedDisplaySource[] = await Promise.all(
+    sources.map(async (source) => {
+      if (displayStructure?.derivedOutputColumns.has(source.tableName)) {
+        return { source, columns: [] };
+      }
+      const metaReq = resolveSectionMetadataTarget(sourceTab, source, conn, effectiveDbType, executionDatabase);
+      try {
+        const loaded = await loadTableColumns({
+          connectionId: metaReq.connectionId,
+          database: metaReq.database,
+          schema: metaReq.schema,
+          tableName: metaReq.tableName,
+          databaseType: metaReq.databaseType,
+          driverProfile: metaReq.driverProfile,
+          catalog: metaReq.catalog,
+        });
+        return {
+          source,
+          columns: loaded.columns,
+          tableMeta: {
+            catalog: metaReq.catalog,
+            database: metaReq.database,
+            schema: metaReq.writeSchema || loaded.schema,
+            tableName: metaReq.tableName,
+            primaryKeys: loaded.columns.filter((c) => c.is_primary_key).map((c) => c.name),
+            columns: loaded.columns,
+          },
+        };
+      } catch {
+        return { source, columns: [] };
+      }
+    }),
+  );
+
+  const singleTableMeta = loadedSources.length === 1 ? loadedSources[0]?.tableMeta : undefined;
+  return {
+    tableMeta: singleTableMeta,
+    resolveForResult: (result: QueryResult) => {
+      if (!result.columns.length) return {};
+      const info = buildOrdinalDisplayMetadataFromSources(effectiveDbType, analysis!, result.columns, loadedSources, displayStructure?.derivedOutputColumns);
+      return {
+        columnComments: info.comments,
+        columnTypeLabels: info.typeLabels,
+        sourceColumns: info.sourceColumns,
+      };
+    },
+  };
+}
+
+interface ResolvedStatementMetaResult {
+  editability: TestSheetSectionEditability;
+  columnComments?: Array<string | undefined>;
+  columnTypeLabels?: Array<string | undefined>;
+}
+
 async function resolveStatementExecutionAndEditability(
   sourceTab: Pick<QueryTab, "connectionId" | "database" | "schema" | "catalog">,
   sql: string,
@@ -133,29 +290,61 @@ async function resolveStatementExecutionAndEditability(
   executionDatabase: string,
 ): Promise<{
   executedSql: string;
-  editabilityPromise: (result: QueryResult) => Promise<TestSheetSectionEditability>;
+  editabilityPromise: (result: QueryResult) => Promise<ResolvedStatementMetaResult>;
 }> {
   if (!effectiveDbType) {
     return {
       executedSql: sql,
-      editabilityPromise: async () => ({ editable: false, reason: "metadata-unavailable", allowInsert: false, allowDelete: false }),
+      editabilityPromise: async () => ({
+        editability: { editable: false, reason: "metadata-unavailable", allowInsert: false, allowDelete: false },
+      }),
     };
   }
 
   try {
     const editability = await api.analyzeEditableQueryEditability(sql);
     if (!editability.editable) {
+      const displayFallback = await resolveDisplayMetadataFromSql(sourceTab, sql, conn, effectiveDbType, executionDatabase);
       return {
         executedSql: sql,
-        editabilityPromise: async () => ({ editable: false, reason: editability.reason, allowInsert: false, allowDelete: false }),
+        editabilityPromise: async (result: QueryResult) => {
+          const display = displayFallback?.resolveForResult(result);
+          return {
+            editability: {
+              editable: false,
+              reason: editability.reason,
+              tableMeta: displayFallback?.tableMeta,
+              sourceColumns: display?.sourceColumns,
+              allowInsert: false,
+              allowDelete: false,
+            },
+            columnComments: display?.columnComments,
+            columnTypeLabels: display?.columnTypeLabels,
+          };
+        },
       };
     }
 
     const sources = editableSourcesFromAnalysis(editability.analysis);
     if (sources.length !== 1) {
+      const displayFallback = await resolveDisplayMetadataFromSql(sourceTab, sql, conn, effectiveDbType, executionDatabase);
       return {
         executedSql: sql,
-        editabilityPromise: async () => ({ editable: false, reason: "complex-source", allowInsert: false, allowDelete: false }),
+        editabilityPromise: async (result: QueryResult) => {
+          const display = displayFallback?.resolveForResult(result);
+          return {
+            editability: {
+              editable: false,
+              reason: "complex-source",
+              tableMeta: displayFallback?.tableMeta,
+              sourceColumns: display?.sourceColumns,
+              allowInsert: false,
+              allowDelete: false,
+            },
+            columnComments: display?.columnComments,
+            columnTypeLabels: display?.columnTypeLabels,
+          };
+        },
       };
     }
 
@@ -171,10 +360,12 @@ async function resolveStatementExecutionAndEditability(
       catalog: metaReq.catalog,
     });
     const metadata = loaded.metadata;
-    if (!metadata.columns.length || metadata.tableType?.toUpperCase().includes("VIEW")) {
+    if (!metadata.columns.length) {
       return {
         executedSql: sql,
-        editabilityPromise: async () => ({ editable: false, reason: "metadata-unavailable", allowInsert: false, allowDelete: false }),
+        editabilityPromise: async () => ({
+          editability: { editable: false, reason: "metadata-unavailable", allowInsert: false, allowDelete: false },
+        }),
       };
     }
 
@@ -187,8 +378,32 @@ async function resolveStatementExecutionAndEditability(
       columns: metadata.columns,
     };
 
+    const isView = Boolean(metadata.tableType?.toUpperCase().includes("VIEW"));
     const primaryKeys = metadata.primaryKeys;
     const boundAnalysis = expandStarColumns(bindSectionColumnsForSource(effectiveDbType, editability.analysis, source, metadata.columns), source, metadata.columns);
+    const displaySources: LoadedDisplaySource[] = [{ source, columns: metadata.columns, tableMeta }];
+
+    if (isView) {
+      return {
+        executedSql: sql,
+        editabilityPromise: async (result: QueryResult) => {
+          const display = buildOrdinalDisplayMetadataFromSources(effectiveDbType, boundAnalysis, result.columns, displaySources);
+          return {
+            editability: {
+              editable: false,
+              reason: "metadata-unavailable",
+              tableMeta,
+              sourceColumns: display.sourceColumns,
+              allowInsert: false,
+              allowDelete: false,
+            },
+            columnComments: display.comments,
+            columnTypeLabels: display.typeLabels,
+          };
+        },
+      };
+    }
+
     const existingResultNames = boundAnalysis.columns.map((c) => c.resultName);
     const missingPks = primaryKeys.filter((pk) => {
       if (boundAnalysis.selectStar) return false;
@@ -212,20 +427,30 @@ async function resolveStatementExecutionAndEditability(
 
     return {
       executedSql,
-      editabilityPromise: async (result: QueryResult): Promise<TestSheetSectionEditability> => {
-        if (result.execution_error) {
-          return { editable: false, reason: "error", tableMeta, allowInsert: false, allowDelete: false };
-        }
-        if (primaryKeys.length === 0) {
-          return { editable: false, reason: "no-primary-key", tableMeta, allowInsert: false, allowDelete: false };
-        }
-
+      editabilityPromise: async (result: QueryResult): Promise<ResolvedStatementMetaResult> => {
+        const display = buildOrdinalDisplayMetadataFromSources(effectiveDbType, boundAnalysis, result.columns, displaySources);
         const sourceCols = sourceColumnsForResult(boundAnalysis, result.columns, source.key, effectiveDbType, primaryKeys);
         if (sourceCols && hiddenPks.length > 0) {
           for (const proj of hiddenPks) {
             const idx = result.columns.findIndex((c) => c.toLowerCase() === proj.alias.toLowerCase());
             if (idx >= 0) sourceCols[idx] = proj.sourceName;
           }
+        }
+        const effectiveSourceCols = sourceCols ?? display.sourceColumns;
+
+        if (result.execution_error) {
+          return {
+            editability: { editable: false, reason: "error", tableMeta, sourceColumns: effectiveSourceCols, allowInsert: false, allowDelete: false },
+            columnComments: display.comments,
+            columnTypeLabels: display.typeLabels,
+          };
+        }
+        if (primaryKeys.length === 0) {
+          return {
+            editability: { editable: false, reason: "no-primary-key", tableMeta, sourceColumns: effectiveSourceCols, allowInsert: false, allowDelete: false },
+            columnComments: display.comments,
+            columnTypeLabels: display.typeLabels,
+          };
         }
 
         let pkPresent = false;
@@ -241,24 +466,38 @@ async function resolveStatementExecutionAndEditability(
         }
 
         if (!pkPresent) {
-          return { editable: false, reason: "primary-key-not-returned", tableMeta, allowInsert: false, allowDelete: false };
+          return {
+            editability: { editable: false, reason: "primary-key-not-returned", tableMeta, sourceColumns: effectiveSourceCols, allowInsert: false, allowDelete: false },
+            columnComments: display.comments,
+            columnTypeLabels: display.typeLabels,
+          };
         }
         if (!allEditableColumnsWriteable(boundAnalysis, result.columns, undefined, effectiveDbType)) {
-          return { editable: false, reason: "aliased-columns", tableMeta, allowInsert: false, allowDelete: false };
+          return {
+            editability: { editable: false, reason: "aliased-columns", tableMeta, sourceColumns: effectiveSourceCols, allowInsert: false, allowDelete: false },
+            columnComments: display.comments,
+            columnTypeLabels: display.typeLabels,
+          };
         }
         return {
-          editable: true,
-          tableMeta,
-          sourceColumns: sourceCols,
-          allowInsert: true,
-          allowDelete: true,
+          editability: {
+            editable: true,
+            tableMeta,
+            sourceColumns: effectiveSourceCols,
+            allowInsert: true,
+            allowDelete: true,
+          },
+          columnComments: display.comments,
+          columnTypeLabels: display.typeLabels,
         };
       },
     };
   } catch {
     return {
       executedSql: sql,
-      editabilityPromise: async () => ({ editable: false, reason: "metadata-unavailable", allowInsert: false, allowDelete: false }),
+      editabilityPromise: async () => ({
+        editability: { editable: false, reason: "metadata-unavailable", allowInsert: false, allowDelete: false },
+      }),
     };
   }
 }
@@ -534,6 +773,14 @@ export const useTestSheetStore = defineStore("testSheet", () => {
   function updateNewRowCell(sessionId: string, sectionId: string, newRowIndex: number, colIndex: number, value: CellValue, options?: { recordHistory?: boolean }) {
     const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
     if (!section || !section.editability.editable || !section.editability.allowInsert) return;
+    if (newRowIndex === section.newRows.length) {
+      // Materialize trailing blank row only when a non-empty value is entered.
+      if (value === null || value === "") return;
+      if (options?.recordHistory !== false) pushUndoSnapshot(section);
+      const created = section.columns.map((_, idx) => (idx === colIndex ? value : null));
+      section.newRows.push(created);
+      return;
+    }
     const row = section.newRows[newRowIndex];
     if (!row) return;
     if (cellsEqual(row[colIndex] ?? null, value)) return;
@@ -574,17 +821,17 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
     if (!section || !section.editability.editable) return;
     const norm = normalizeVisualRange(range);
-    const existingCount = section.workingRows.length;
     pushUndoSnapshot(section);
 
     const newIndicesToRemove: number[] = [];
     for (let r = norm.minRow; r <= norm.maxRow; r += 1) {
-      if (r < existingCount) {
-        if (section.editability.allowDelete && !section.deletedRows.includes(r)) {
-          section.deletedRows.push(r);
+      const target = resolveSectionVisualRow(section, r);
+      if (target.kind === "existing") {
+        if (section.editability.allowDelete && !section.deletedRows.includes(target.index)) {
+          section.deletedRows.push(target.index);
         }
-      } else {
-        newIndicesToRemove.push(r - existingCount);
+      } else if (target.index < section.newRows.length) {
+        newIndicesToRemove.push(target.index);
       }
     }
     if (newIndicesToRemove.length > 0) {
@@ -614,15 +861,16 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     section.deletedRows = [];
     section.newRows = [];
     section.newRowStyles = {};
+    reapplySectionSort(section);
   }
 
   function setVisualCellValue(section: TestSheetSection, visRow: number, colIndex: number, value: CellValue): boolean {
-    const existingCount = section.workingRows.length;
-    if (visRow < existingCount) {
-      return applyCellValueMutation(section, visRow, colIndex, value);
+    const target = resolveSectionVisualRow(section, visRow);
+    if (target.kind === "existing") {
+      return applyCellValueMutation(section, target.index, colIndex, value);
     }
     if (!section.editability.allowInsert) return false;
-    const newRowIdx = visRow - existingCount;
+    const newRowIdx = target.index;
     while (section.newRows.length <= newRowIdx) {
       section.newRows.push(section.columns.map(() => null));
     }
@@ -630,6 +878,51 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     if (cellsEqual(row[colIndex] ?? null, value)) return false;
     row[colIndex] = value;
     return true;
+  }
+
+  function buildEffectiveWorkingRows(section: TestSheetSection): CellValue[][] {
+    return section.workingRows.map((row, rowIdx) => {
+      const dirty = section.dirtyRows[rowIdx];
+      if (!dirty) return row;
+      const merged = [...row];
+      for (const [colKey, val] of Object.entries(dirty)) {
+        merged[Number(colKey)] = val;
+      }
+      return merged;
+    });
+  }
+
+  function reapplySectionSort(section: TestSheetSection, columnTypeOverride?: string) {
+    const colIdx = section.sortColumnIndex;
+    const dir = section.sortDirection;
+    if (colIdx == null || !dir || colIdx < 0 || colIdx >= section.columns.length) {
+      section.sortColumn = null;
+      section.sortColumnIndex = null;
+      section.sortDirection = null;
+      section.sortedRowOrder = undefined;
+      return;
+    }
+    const effectiveType = columnTypeOverride ?? (section.columnTypeLabels?.[colIdx]?.trim() || undefined) ?? (section.columnTypes?.[colIdx]?.trim() || undefined);
+    section.sortedRowOrder = sortDataGridRowIndexes(buildEffectiveWorkingRows(section), colIdx, dir, effectiveType);
+  }
+
+  function sortSectionColumn(sessionId: string, sectionId: string, column: string | null, columnIndex: number | null, direction: DataGridSortDirection | null, columnType?: string) {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section) return;
+    if (!direction || column === null || columnIndex === null || columnIndex < 0 || columnIndex >= section.columns.length) {
+      section.sortColumn = null;
+      section.sortColumnIndex = null;
+      section.sortDirection = null;
+      section.sortedRowOrder = undefined;
+    } else {
+      section.sortColumn = column;
+      section.sortColumnIndex = columnIndex;
+      section.sortDirection = direction;
+      reapplySectionSort(section, columnType);
+    }
+    if (activeSelection.value?.sessionId === sessionId && activeSelection.value?.sectionId === sectionId) {
+      activeSelection.value = null;
+    }
   }
 
   function pasteMatrix(sessionId: string, sectionId: string, startVisualRow: number, startColIndex: number, matrix: CellValue[][], visibleColIndexes: number[]): number {
@@ -660,9 +953,11 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
     if (!section || !section.editability.editable) return 0;
     const norm = normalizeVisualRange(range);
+    const maxDataRow = Math.min(norm.maxRow, section.workingRows.length + section.newRows.length - 1);
+    if (maxDataRow < norm.minRow) return 0;
     pushUndoSnapshot(section);
     let cleared = 0;
-    for (let r = norm.minRow; r <= norm.maxRow; r += 1) {
+    for (let r = norm.minRow; r <= maxDataRow; r += 1) {
       for (let c = norm.minCol; c <= norm.maxCol; c += 1) {
         const colIndex = visibleColIndexes[c];
         if (colIndex === undefined) continue;
@@ -718,9 +1013,9 @@ export const useTestSheetStore = defineStore("testSheet", () => {
   }
 
   function mutateVisualCellStyle(section: TestSheetSection, visRow: number, colIndex: number, nextStyle: TestSheetCellStyle | undefined) {
-    const existingCount = section.workingRows.length;
-    const targetMap = visRow < existingCount ? section.cellStyles : section.newRowStyles;
-    const rowKey = visRow < existingCount ? visRow : visRow - existingCount;
+    const target = resolveSectionVisualRow(section, visRow);
+    const targetMap = target.kind === "existing" ? section.cellStyles : section.newRowStyles;
+    const rowKey = target.index;
     if (!nextStyle) {
       if (targetMap[rowKey]) {
         delete targetMap[rowKey][colIndex];
@@ -854,7 +1149,8 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         const prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.sql, conn, effectiveDbType, executionDatabase);
         try {
           const result = await executeSingleStatement(sourceTab.connectionId, executionDatabase, prepared.executedSql, executionSchema, sourceTab.catalog, timeoutSecs, maxRows);
-          const editability = await prepared.editabilityPromise(result);
+          const resolvedMeta = await prepared.editabilityPromise(result);
+          const editability = resolvedMeta.editability;
           const baselineRows = cloneRows(result.rows as CellValue[][]);
           const workingRows = cloneRows(result.rows as CellValue[][]);
           const title = deriveTestSheetStatementTitle(stmt.sql, stmt.statementIndex, effectiveDbType, result);
@@ -869,6 +1165,8 @@ export const useTestSheetStore = defineStore("testSheet", () => {
             title,
             columns,
             columnTypes: [...(result.column_types ?? [])],
+            columnComments: resolvedMeta.columnComments,
+            columnTypeLabels: resolvedMeta.columnTypeLabels,
             hiddenColumnIndexes,
             userHiddenColumnIndexes: [],
             baselineRows,
@@ -1018,6 +1316,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         section.baselineRows = cloneRows(latestResult.rows as CellValue[][]);
         if (sectionChangeCounts(section).total === 0) {
           section.workingRows = cloneRows(latestResult.rows as CellValue[][]);
+          reapplySectionSort(section);
         }
         section.diff = computeTestSheetSectionDiff({
           baselineColumns: section.columns,
@@ -1043,7 +1342,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     if (!session) throw new Error("Test Sheet session not found.");
     session.isImporting = true;
     try {
-      const outcome = await executeTestSheetImportPlan(session, plan);
+      const outcome = plan.mode === "full-sync" ? await executeTestSheetFullSyncPlan(session, plan) : await executeTestSheetImportPlan(session, plan);
       const committedIds = new Set(plan.sections.map((sec) => sec.sectionId));
       for (const section of session.sections) {
         if (!committedIds.has(section.id)) continue;
@@ -1070,13 +1369,28 @@ export const useTestSheetStore = defineStore("testSheet", () => {
           }
         });
         section.workingRows = nextWorkingRows;
-        // Append inserted rows and their styles to workingRows.
+        const sectionPlan = plan.sections.find((secPlan) => secPlan.sectionId === section.id);
+        // Append inserted rows (with any auto-generated PKs echoed back) and highlight generated PK cells.
         section.newRows.forEach((row, idx) => {
           const newIdx = section.workingRows.length;
-          section.workingRows.push([...row]);
+          const nextRow = [...row];
           if (section.newRowStyles[idx]) {
-            remappedStyles[newIdx] = section.newRowStyles[idx];
+            remappedStyles[newIdx] = { ...section.newRowStyles[idx] };
           }
+          const generatedCols = sectionPlan?.generatedPkEdits?.[idx];
+          if (generatedCols) {
+            if (!remappedStyles[newIdx]) remappedStyles[newIdx] = {};
+            for (const [colKey, pkVal] of Object.entries(generatedCols)) {
+              const colIdx = Number(colKey);
+              nextRow[colIdx] = pkVal;
+              remappedStyles[newIdx][colIdx] = {
+                ...remappedStyles[newIdx][colIdx],
+                backgroundColor: "#a7f3d0",
+                bold: true,
+              };
+            }
+          }
+          section.workingRows.push(nextRow);
         });
         section.cellStyles = remappedStyles;
         // Clear pending edits while keeping baselineRows intact as requested.
@@ -1084,6 +1398,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         section.deletedRows = [];
         section.newRows = [];
         section.newRowStyles = {};
+        reapplySectionSort(section);
         delete sectionHistory.value[section.id];
       }
       session.lastImportAt = Date.now();
@@ -1131,6 +1446,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     setSectionHeight,
     setColumnWidth,
     setSectionCustomKeyColumns,
+    sortSectionColumn,
     setCellValue,
     addNewRow,
     updateNewRowCell,

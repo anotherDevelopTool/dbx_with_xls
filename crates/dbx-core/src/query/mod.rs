@@ -7268,6 +7268,705 @@ async fn exec_tx_agent_inner(
     Ok(db::QueryResult { execution_time_ms: start.elapsed().as_millis(), ..result })
 }
 
+/// Executes transactional upsert steps (UPDATE first; if 0 matched/updatable, INSERT)
+/// across all relational engines inside a single transaction.
+pub async fn execute_upsert_in_transaction(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    steps: &[crate::data_grid_sql::DataGridUpsertStep],
+    schema: Option<&str>,
+    catalog: Option<&str>,
+) -> Result<db::QueryResult, String> {
+    if steps.is_empty() {
+        return Ok(empty_query_result(0));
+    }
+    let all_sqls: Vec<String> = steps
+        .iter()
+        .flat_map(|step| {
+            step.primary_sql.iter().chain(step.exists_sql.iter()).chain(step.fallback_insert_sql.iter()).cloned()
+        })
+        .collect();
+    if all_sqls.is_empty() {
+        return Ok(empty_query_result(0));
+    }
+
+    let pool_database = query_pool_database(database, catalog);
+    let pool_key = state.get_or_create_pool(connection_id, pool_database).await?;
+    let db_type = connection_database_type(state, connection_id).await;
+    check_read_only_for_connection_multi(state, &pool_key, &all_sqls)
+        .await
+        .map_err(QueryExecutionError::into_legacy_string)?;
+
+    let start = std::time::Instant::now();
+    let mysql_catalog_dialect = connection_mysql_catalog_dialect(state, connection_id).await;
+    let operation_budget = configured_operation_budget_for_pool_key(state, &pool_key).await;
+    let path = { state.pool_handle(&pool_key).await.as_ref().map(batch_transaction_path) };
+
+    let result = match path {
+        Some(BatchTransactionPath::Pg(pool)) => {
+            let cancel_context = state.get_postgres_cancel_context(pool_key.as_str()).await;
+            exec_upsert_tx_pg(pool, db_type, steps, schema, start, operation_budget, cancel_context).await
+        }
+        Some(BatchTransactionPath::Mysql(pool)) => {
+            exec_upsert_tx_mysql(
+                state,
+                &pool_key,
+                pool,
+                steps,
+                start,
+                operation_budget,
+                mysql_catalog_dialect,
+                catalog,
+                database,
+            )
+            .await
+        }
+        Some(BatchTransactionPath::Sqlite(pool)) => exec_upsert_tx_sqlite(pool, steps, start, &operation_budget).await,
+        Some(BatchTransactionPath::Explicit) => {
+            let mysql_dialect = connection_mysql_query_dialect(state, connection_id).await;
+            exec_upsert_tx_explicit(state, &pool_key, mysql_dialect, Some(database), steps, schema, start).await
+        }
+        Some(BatchTransactionPath::Agent(_)) => {
+            exec_upsert_tx_manual(state, connection_id, database, steps, schema, catalog, start).await
+        }
+        Some(BatchTransactionPath::Unsupported) => {
+            Err("The active backend cannot provide a rollbackable transaction for full sync.".to_string())
+        }
+        None => Err("Connection not found for transaction".to_string()),
+    };
+
+    if let Err(err) = result.as_ref() {
+        discard_pool_after_error(state, &pool_key, db_type, err).await;
+    } else {
+        crate::object_cache::invalidate_for_statements(&state.storage, connection_id, &all_sqls, db_type).await;
+    }
+
+    result
+}
+
+async fn exec_upsert_tx_pg(
+    pool: deadpool_postgres::Pool,
+    db_type: Option<DatabaseType>,
+    steps: &[crate::data_grid_sql::DataGridUpsertStep],
+    schema: Option<&str>,
+    start: std::time::Instant,
+    budget: DbOperationBudget,
+    cancel_context: Option<db::postgres::PostgresCancelContext>,
+) -> Result<db::QueryResult, String> {
+    let mut client = db::postgres::checkout_postgres_client(&pool, None, budget.checkout_timeout)
+        .await
+        .map_err(|e| format!("Failed to acquire connection: {e}"))?;
+    let had_schema = schema.is_some();
+    if let Some(s) = schema {
+        db::postgres::set_postgres_search_path(
+            &client,
+            s,
+            db::postgres::PostgresSearchPathContext::Transaction,
+            budget.recycle_timeout,
+        )
+        .await
+        .map_err(|e| format!("SET search_path failed: {e}"))?;
+    }
+
+    let tx_res: Result<u64, String> = async {
+        let tx = tokio::time::timeout(budget.recycle_timeout, client.transaction())
+            .await
+            .map_err(|_| "Failed to begin transaction: timed out".to_string())?
+            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+        let mut total_affected: u64 = 0;
+
+        for (i, step) in steps.iter().enumerate() {
+            let mut handled = false;
+            if let Some(primary_sql) = step.primary_sql.as_deref() {
+                let encoded = db::postgres::encode_postgres_sql(tx.client(), primary_sql).map_err(|e| e.to_string())?;
+                let mut is_server_error = false;
+                let affected = db::postgres::wait_postgres_operation(
+                    tx.client().cancel_token(),
+                    cancel_context.clone(),
+                    budget.query_timeout,
+                    budget.cancel_timeout,
+                    async {
+                        tx.execute(&encoded, &[]).await.map_err(|err| {
+                            is_server_error = err.as_db_error().is_some();
+                            err.to_string()
+                        })
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    postgres_transaction_statement_error(i + 1, &e, primary_sql, is_server_error).to_string()
+                })?;
+                total_affected += affected;
+                if step.fallback_insert_sql.is_none() || affected > 0 {
+                    handled = true;
+                }
+            }
+            if !handled {
+                if let Some(insert_sql) = step.fallback_insert_sql.as_deref() {
+                    let exists = if let Some(exists_sql) = step.exists_sql.as_deref() {
+                        let encoded =
+                            db::postgres::encode_postgres_sql(tx.client(), exists_sql).map_err(|e| e.to_string())?;
+                        tx.query_opt(&encoded, &[])
+                            .await
+                            .map_err(|e| format!("Statement {} check failed: {e}", i + 1))?
+                            .is_some()
+                    } else {
+                        false
+                    };
+                    if !exists {
+                        let encoded =
+                            db::postgres::encode_postgres_sql(tx.client(), insert_sql).map_err(|e| e.to_string())?;
+                        let mut is_server_error = false;
+                        let affected = db::postgres::wait_postgres_operation(
+                            tx.client().cancel_token(),
+                            cancel_context.clone(),
+                            budget.query_timeout,
+                            budget.cancel_timeout,
+                            async {
+                                tx.execute(&encoded, &[]).await.map_err(|err| {
+                                    is_server_error = err.as_db_error().is_some();
+                                    err.to_string()
+                                })
+                            },
+                        )
+                        .await
+                        .map_err(|e| {
+                            postgres_transaction_statement_error(i + 1, &e, insert_sql, is_server_error).to_string()
+                        })?;
+                        total_affected += affected;
+                    }
+                }
+            }
+        }
+        tokio::time::timeout(budget.cleanup_timeout, tx.commit())
+            .await
+            .map_err(|_| "COMMIT timed out".to_string())?
+            .map_err(|e| format!("COMMIT failed: {e}"))?;
+        Ok(total_affected)
+    }
+    .await;
+
+    if had_schema {
+        let _ = db::postgres::execute_postgres_infra_statement(
+            &client,
+            db::postgres::reset_search_path_sql(db_type),
+            budget.cleanup_timeout,
+            "schema.reset",
+        )
+        .await;
+    }
+
+    let total_affected = tx_res?;
+    Ok(db::QueryResult {
+        affected_rows: total_affected,
+        execution_time_ms: start.elapsed().as_millis(),
+        ..empty_query_result(total_affected)
+    })
+}
+
+async fn exec_upsert_tx_mysql(
+    state: &AppState,
+    pool_key: &str,
+    pool: db::mysql::MySqlPool,
+    steps: &[crate::data_grid_sql::DataGridUpsertStep],
+    start: std::time::Instant,
+    budget: DbOperationBudget,
+    catalog_dialect: Option<db::mysql::MySqlCatalogDialect>,
+    catalog: Option<&str>,
+    database: &str,
+) -> Result<db::QueryResult, String> {
+    let mut conn = db::mysql::get_conn_with_health_check_with_timeout(&pool, budget.checkout_timeout).await?;
+    apply_oceanbase_mysql_session_timeout(state, pool_key, &mut conn, budget.query_timeout).await?;
+    db::mysql::apply_catalog_database_context(&mut conn, catalog_dialect, catalog, database).await?;
+    mysql_query_drop_with_timeout(
+        &mut conn,
+        "START TRANSACTION",
+        budget.recycle_timeout,
+        "Failed to begin transaction",
+    )
+    .await?;
+
+    let mut total_affected: u64 = 0;
+    for (i, step) in steps.iter().enumerate() {
+        let mut handled = false;
+        if let Some(primary_sql) = step.primary_sql.as_deref() {
+            match mysql_query_iter_with_timeout(&mut conn, primary_sql, budget.query_timeout).await {
+                Ok(affected) => {
+                    total_affected += affected;
+                    if step.fallback_insert_sql.is_none() || affected > 0 {
+                        handled = true;
+                    }
+                }
+                Err(e) => {
+                    let _ =
+                        mysql_query_drop_with_timeout(&mut conn, "ROLLBACK", budget.cleanup_timeout, "ROLLBACK failed")
+                            .await;
+                    return Err(query_error_with_omitted_sql_context(
+                        &format!("Statement {} failed: {e}", i + 1),
+                        primary_sql,
+                    ));
+                }
+            }
+        }
+        if !handled {
+            if let Some(insert_sql) = step.fallback_insert_sql.as_deref() {
+                let exists = if let Some(exists_sql) = step.exists_sql.as_deref() {
+                    let check_res: Result<Option<mysql_async::Row>, String> = match budget.query_timeout {
+                        Some(timeout_duration) => tokio::time::timeout(timeout_duration, conn.query_first(exists_sql))
+                            .await
+                            .map_err(|_| format!("Query timed out after {} seconds", timeout_duration.as_secs()))
+                            .and_then(|r| r.map_err(|e| e.to_string())),
+                        None => conn.query_first(exists_sql).await.map_err(|e| e.to_string()),
+                    };
+                    match check_res {
+                        Ok(row) => row.is_some(),
+                        Err(e) => {
+                            let _ = mysql_query_drop_with_timeout(
+                                &mut conn,
+                                "ROLLBACK",
+                                budget.cleanup_timeout,
+                                "ROLLBACK failed",
+                            )
+                            .await;
+                            return Err(query_error_with_omitted_sql_context(
+                                &format!("Statement {} check failed: {e}", i + 1),
+                                exists_sql,
+                            ));
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !exists {
+                    match mysql_query_iter_with_timeout(&mut conn, insert_sql, budget.query_timeout).await {
+                        Ok(affected) => total_affected += affected,
+                        Err(e) => {
+                            let _ = mysql_query_drop_with_timeout(
+                                &mut conn,
+                                "ROLLBACK",
+                                budget.cleanup_timeout,
+                                "ROLLBACK failed",
+                            )
+                            .await;
+                            return Err(query_error_with_omitted_sql_context(
+                                &format!("Statement {} failed: {e}", i + 1),
+                                insert_sql,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    mysql_query_drop_with_timeout(&mut conn, "COMMIT", budget.cleanup_timeout, "COMMIT failed").await?;
+    Ok(db::QueryResult {
+        affected_rows: total_affected,
+        execution_time_ms: start.elapsed().as_millis(),
+        ..empty_query_result(total_affected)
+    })
+}
+
+async fn exec_upsert_tx_sqlite(
+    pool: db::sqlite::SqliteHandle,
+    steps: &[crate::data_grid_sql::DataGridUpsertStep],
+    start: std::time::Instant,
+    budget: &DbOperationBudget,
+) -> Result<db::QueryResult, String> {
+    let steps = steps.to_vec();
+    if let Some(worker) = pool.worker() {
+        return tokio::spawn(async move {
+            let mut session = worker.session().await;
+            session.query("BEGIN", None).await.map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            let outcome: Result<db::QueryResult, String> = async {
+                let mut total_affected = 0u64;
+                for (i, step) in steps.iter().enumerate() {
+                    let mut handled = false;
+                    if let Some(primary_sql) = step.primary_sql.as_deref() {
+                        let affected = session
+                            .query(primary_sql, None)
+                            .await
+                            .map_err(|e| {
+                                query_error_with_omitted_sql_context(
+                                    &format!("Statement {} failed: {e}", i + 1),
+                                    primary_sql,
+                                )
+                            })?
+                            .affected_rows;
+                        total_affected += affected;
+                        if step.fallback_insert_sql.is_none() || affected > 0 {
+                            handled = true;
+                        }
+                    }
+                    if !handled {
+                        if let Some(insert_sql) = step.fallback_insert_sql.as_deref() {
+                            let exists = if let Some(exists_sql) = step.exists_sql.as_deref() {
+                                let res = session.query(exists_sql, None).await.map_err(|e| {
+                                    query_error_with_omitted_sql_context(
+                                        &format!("Statement {} check failed: {e}", i + 1),
+                                        exists_sql,
+                                    )
+                                })?;
+                                !res.rows.is_empty()
+                            } else {
+                                false
+                            };
+                            if !exists {
+                                let affected = session
+                                    .query(insert_sql, None)
+                                    .await
+                                    .map_err(|e| {
+                                        query_error_with_omitted_sql_context(
+                                            &format!("Statement {} failed: {e}", i + 1),
+                                            insert_sql,
+                                        )
+                                    })?
+                                    .affected_rows;
+                                total_affected += affected;
+                            }
+                        }
+                    }
+                }
+                let committed = session.query("COMMIT", None).await.map_err(|e| format!("COMMIT failed: {e}"))?;
+                Ok(db::QueryResult {
+                    affected_rows: total_affected,
+                    execution_time_ms: start.elapsed().as_millis(),
+                    ..committed
+                })
+            }
+            .await;
+            if outcome.is_err() {
+                let _ = session.query("ROLLBACK", None).await;
+            }
+            outcome
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    let _timeout = budget.query_timeout;
+    tokio::task::spawn_blocking(move || {
+        pool.with_connection(|conn| {
+            conn.execute_batch("BEGIN").map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            let mut total_affected: u64 = 0;
+            let run = (|| -> Result<u64, String> {
+                for (i, step) in steps.iter().enumerate() {
+                    let mut handled = false;
+                    if let Some(primary_sql) = step.primary_sql.as_deref() {
+                        let clean = primary_sql.trim().trim_end_matches(';');
+                        let affected = conn.execute(clean, []).map_err(|e| {
+                            query_error_with_omitted_sql_context(
+                                &format!("Statement {} failed: {e}", i + 1),
+                                primary_sql,
+                            )
+                        })? as u64;
+                        total_affected += affected;
+                        if step.fallback_insert_sql.is_none() || affected > 0 {
+                            handled = true;
+                        }
+                    }
+                    if !handled {
+                        if let Some(insert_sql) = step.fallback_insert_sql.as_deref() {
+                            let exists = if let Some(exists_sql) = step.exists_sql.as_deref() {
+                                let clean = exists_sql.trim().trim_end_matches(';');
+                                let mut stmt = conn.prepare(clean).map_err(|e| {
+                                    query_error_with_omitted_sql_context(
+                                        &format!("Statement {} check failed: {e}", i + 1),
+                                        exists_sql,
+                                    )
+                                })?;
+                                stmt.exists([]).map_err(|e| {
+                                    query_error_with_omitted_sql_context(
+                                        &format!("Statement {} check failed: {e}", i + 1),
+                                        exists_sql,
+                                    )
+                                })?
+                            } else {
+                                false
+                            };
+                            if !exists {
+                                let clean = insert_sql.trim().trim_end_matches(';');
+                                let affected = conn.execute(clean, []).map_err(|e| {
+                                    query_error_with_omitted_sql_context(
+                                        &format!("Statement {} failed: {e}", i + 1),
+                                        insert_sql,
+                                    )
+                                })? as u64;
+                                total_affected += affected;
+                            }
+                        }
+                    }
+                }
+                Ok(total_affected)
+            })();
+            match run {
+                Ok(total) => {
+                    conn.execute_batch("COMMIT").map_err(|e| format!("COMMIT failed: {e}"))?;
+                    Ok(db::QueryResult {
+                        affected_rows: total,
+                        execution_time_ms: start.elapsed().as_millis(),
+                        ..empty_query_result(total)
+                    })
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(e)
+                }
+            }
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn exec_upsert_tx_explicit(
+    state: &AppState,
+    pool_key: &str,
+    mysql_dialect: db::mysql::MySqlQueryDialect,
+    database: Option<&str>,
+    steps: &[crate::data_grid_sql::DataGridUpsertStep],
+    schema: Option<&str>,
+    start: std::time::Instant,
+) -> Result<db::QueryResult, String> {
+    do_execute(
+        state,
+        pool_key,
+        mysql_dialect,
+        database,
+        "BEGIN TRANSACTION",
+        schema,
+        None,
+        QueryExecutionOptions::default(),
+    )
+    .await
+    .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+
+    let mut total_affected: u64 = 0;
+    for (i, step) in steps.iter().enumerate() {
+        let mut handled = false;
+        if let Some(primary_sql) = step.primary_sql.as_deref() {
+            match do_execute(
+                state,
+                pool_key,
+                mysql_dialect,
+                database,
+                primary_sql,
+                schema,
+                None,
+                QueryExecutionOptions::default(),
+            )
+            .await
+            {
+                Ok(res) => {
+                    total_affected += res.affected_rows;
+                    if step.fallback_insert_sql.is_none() || res.affected_rows > 0 {
+                        handled = true;
+                    }
+                }
+                Err(e) => {
+                    let _ = do_execute(
+                        state,
+                        pool_key,
+                        mysql_dialect,
+                        database,
+                        "ROLLBACK",
+                        schema,
+                        None,
+                        QueryExecutionOptions::default(),
+                    )
+                    .await;
+                    return Err(query_error_with_omitted_sql_context(
+                        &format!("Statement {} failed: {e}", i + 1),
+                        primary_sql,
+                    ));
+                }
+            }
+        }
+        if !handled {
+            if let Some(insert_sql) = step.fallback_insert_sql.as_deref() {
+                let exists = if let Some(exists_sql) = step.exists_sql.as_deref() {
+                    match do_execute(
+                        state,
+                        pool_key,
+                        mysql_dialect,
+                        database,
+                        exists_sql,
+                        schema,
+                        None,
+                        QueryExecutionOptions::default(),
+                    )
+                    .await
+                    {
+                        Ok(res) => !res.rows.is_empty(),
+                        Err(e) => {
+                            let _ = do_execute(
+                                state,
+                                pool_key,
+                                mysql_dialect,
+                                database,
+                                "ROLLBACK",
+                                schema,
+                                None,
+                                QueryExecutionOptions::default(),
+                            )
+                            .await;
+                            return Err(query_error_with_omitted_sql_context(
+                                &format!("Statement {} check failed: {e}", i + 1),
+                                exists_sql,
+                            ));
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !exists {
+                    match do_execute(
+                        state,
+                        pool_key,
+                        mysql_dialect,
+                        database,
+                        insert_sql,
+                        schema,
+                        None,
+                        QueryExecutionOptions::default(),
+                    )
+                    .await
+                    {
+                        Ok(res) => total_affected += res.affected_rows,
+                        Err(e) => {
+                            let _ = do_execute(
+                                state,
+                                pool_key,
+                                mysql_dialect,
+                                database,
+                                "ROLLBACK",
+                                schema,
+                                None,
+                                QueryExecutionOptions::default(),
+                            )
+                            .await;
+                            return Err(query_error_with_omitted_sql_context(
+                                &format!("Statement {} failed: {e}", i + 1),
+                                insert_sql,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    do_execute(state, pool_key, mysql_dialect, database, "COMMIT", schema, None, QueryExecutionOptions::default())
+        .await
+        .map_err(|e| format!("COMMIT failed: {e}"))?;
+    Ok(db::QueryResult {
+        affected_rows: total_affected,
+        execution_time_ms: start.elapsed().as_millis(),
+        ..empty_query_result(total_affected)
+    })
+}
+
+async fn exec_upsert_tx_manual(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    steps: &[crate::data_grid_sql::DataGridUpsertStep],
+    schema: Option<&str>,
+    catalog: Option<&str>,
+    start: std::time::Instant,
+) -> Result<db::QueryResult, String> {
+    let txn_session_id = begin_transaction_session(state, connection_id, database, schema, catalog, false).await?;
+    let exec_res: Result<u64, String> = async {
+        let mut total_affected = 0u64;
+        for (i, step) in steps.iter().enumerate() {
+            let mut handled = false;
+            if let Some(primary_sql) = step.primary_sql.as_deref() {
+                let res_list = execute_in_manual_transaction_with_options(
+                    state,
+                    &txn_session_id,
+                    primary_sql,
+                    database,
+                    schema,
+                    ManualTransactionExecutionOptions::default(),
+                )
+                .await?;
+                if let Some(err_res) = res_list.iter().find(|r| r.execution_error) {
+                    let msg = err_res.error.as_ref().map(|e| e.message.as_str()).unwrap_or("Execution error");
+                    return Err(query_error_with_omitted_sql_context(
+                        &format!("Statement {} failed: {msg}", i + 1),
+                        primary_sql,
+                    ));
+                }
+                let affected: u64 = res_list.iter().map(|r| r.result.affected_rows).sum();
+                total_affected += affected;
+                if step.fallback_insert_sql.is_none() || affected > 0 {
+                    handled = true;
+                }
+            }
+            if !handled {
+                if let Some(insert_sql) = step.fallback_insert_sql.as_deref() {
+                    let exists = if let Some(exists_sql) = step.exists_sql.as_deref() {
+                        let check_list = execute_in_manual_transaction_with_options(
+                            state,
+                            &txn_session_id,
+                            exists_sql,
+                            database,
+                            schema,
+                            ManualTransactionExecutionOptions::default(),
+                        )
+                        .await?;
+                        if let Some(err_res) = check_list.iter().find(|r| r.execution_error) {
+                            let msg = err_res.error.as_ref().map(|e| e.message.as_str()).unwrap_or("Check failed");
+                            return Err(query_error_with_omitted_sql_context(
+                                &format!("Statement {} check failed: {msg}", i + 1),
+                                exists_sql,
+                            ));
+                        }
+                        check_list.iter().any(|r| !r.result.rows.is_empty())
+                    } else {
+                        false
+                    };
+                    if !exists {
+                        let ins_list = execute_in_manual_transaction_with_options(
+                            state,
+                            &txn_session_id,
+                            insert_sql,
+                            database,
+                            schema,
+                            ManualTransactionExecutionOptions::default(),
+                        )
+                        .await?;
+                        if let Some(err_res) = ins_list.iter().find(|r| r.execution_error) {
+                            let msg = err_res.error.as_ref().map(|e| e.message.as_str()).unwrap_or("Execution error");
+                            return Err(query_error_with_omitted_sql_context(
+                                &format!("Statement {} failed: {msg}", i + 1),
+                                insert_sql,
+                            ));
+                        }
+                        total_affected += ins_list.iter().map(|r| r.result.affected_rows).sum::<u64>();
+                    }
+                }
+            }
+        }
+        Ok(total_affected)
+    }
+    .await;
+
+    match exec_res {
+        Ok(total) => {
+            commit_manual_transaction(state, &txn_session_id).await?;
+            Ok(db::QueryResult {
+                affected_rows: total,
+                execution_time_ms: start.elapsed().as_millis(),
+                ..empty_query_result(total)
+            })
+        }
+        Err(e) => {
+            let _ = rollback_manual_transaction(state, &txn_session_id).await;
+            Err(e)
+        }
+    }
+}
+
 /// Start a manual transaction session, holding a connection from the pool.
 /// Returns a transaction session ID that must be passed to subsequent calls.
 pub async fn begin_manual_transaction(

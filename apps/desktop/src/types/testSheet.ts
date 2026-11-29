@@ -1,5 +1,6 @@
 import type { CellValue } from "@/lib/dataGrid/cellValue";
-import type { DataGridSaveGuard, BlobBoundStatement } from "@/lib/backend/tauri";
+import type { DataGridSortDirection } from "@/lib/dataGrid/dataGridSort";
+import type { DataGridSaveGuard, DataGridUpsertStep, BlobBoundStatement } from "@/lib/backend/tauri";
 import type { DataGridTableMeta } from "@/lib/dataGrid/dataGridSql";
 import type { QueryEditabilityReason } from "@/lib/sql/sqlAnalysis";
 import type { DatabaseType } from "@/types/database";
@@ -85,9 +86,21 @@ export interface TestSheetSection {
   title: string;
   columns: string[];
   columnTypes: string[];
+  /** Ordinal column comments (logical names) resolved from DB table metadata. */
+  columnComments?: Array<string | undefined>;
+  /** Ordinal column type labels carrying declared length/precision from table metadata. */
+  columnTypeLabels?: Array<string | undefined>;
   hiddenColumnIndexes: number[];
   /** Non-PK column indexes hidden by the user in Sheet edit view. */
   userHiddenColumnIndexes: number[];
+  /** Current in-sheet sort column name. */
+  sortColumn?: string | null;
+  /** Current in-sheet sort column index within `columns`. */
+  sortColumnIndex?: number | null;
+  /** Current in-sheet sort direction (`asc` / `desc`). */
+  sortDirection?: DataGridSortDirection | null;
+  /** Canonical workingRows indices in visual display order when sorted. */
+  sortedRowOrder?: number[];
   /** Immutable baseline snapshot captured on Export or explicit "Refresh Baseline". */
   baselineRows: CellValue[][];
   /** Mutable grid rows reflecting committed Import edits (starts equal to baselineRows). */
@@ -139,6 +152,8 @@ export interface TestSheetSectionChangeCounts {
   total: number;
 }
 
+export type TestSheetImportMode = "changes" | "full-sync";
+
 export interface TestSheetImportSectionPlan {
   sectionId: string;
   title: string;
@@ -149,11 +164,15 @@ export interface TestSheetImportSectionPlan {
   rollbackStatements: string[];
   keylessGuards: DataGridSaveGuard[];
   boundStatements?: BlobBoundStatement[];
+  upsertSteps?: DataGridUpsertStep[];
   executionSchema?: string;
+  /** Auto-generated PK values per newRowIndex -> colIndex -> value to echo & highlight after commit. */
+  generatedPkEdits?: Record<number, Record<number, CellValue>>;
   validationError?: string;
 }
 
 export interface TestSheetImportPlan {
+  mode?: TestSheetImportMode;
   sections: TestSheetImportSectionPlan[];
   totalStatements: number;
   hasValidationError: boolean;

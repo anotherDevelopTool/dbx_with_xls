@@ -1,6 +1,7 @@
 import * as api from "@/lib/backend/api";
 import type { CellValue } from "@/lib/dataGrid/cellValue";
 import type { DataGridSaveStatementOptions } from "@/lib/dataGrid/dataGridSql";
+import { resolveNewRowsWithAutoPrimaryKeys } from "@/lib/testSheet/testSheetPkGenerator";
 import type { ConnectionConfig, DatabaseType } from "@/types/database";
 import type { TestSheetImportPlan, TestSheetImportSectionPlan, TestSheetSection, TestSheetSectionChangeCounts, TestSheetSession } from "@/types/testSheet";
 
@@ -16,8 +17,25 @@ export function sectionChangeCounts(section: TestSheetSection): TestSheetSection
   };
 }
 
+export function sectionFullSyncRowCount(section: TestSheetSection): { activeRows: number; deletes: number; total: number } {
+  const deletedCount = section.deletedRows.length;
+  const activeRows = Math.max(0, section.workingRows.length - deletedCount) + section.newRows.length;
+  return {
+    activeRows,
+    deletes: deletedCount,
+    total: activeRows + deletedCount,
+  };
+}
+
 export function sessionTotalChangeCount(session: TestSheetSession): number {
   return session.sections.reduce((acc, sec) => acc + sectionChangeCounts(sec).total, 0);
+}
+
+export function sessionTotalFullSyncCount(session: TestSheetSession): number {
+  return session.sections.reduce((acc, sec) => {
+    if (!sec.editability.editable || !sec.editability.tableMeta) return acc;
+    return acc + sectionFullSyncRowCount(sec).total;
+  }, 0);
 }
 
 /**
@@ -56,6 +74,8 @@ export async function buildTestSheetImportPlan(session: TestSheetSession, ordere
 
     const dirtyEntries: Array<[number, Array<[number, CellValue]>]> = Object.entries(section.dirtyRows).map(([rowKey, cols]) => [Number(rowKey), Object.entries(cols).map(([colKey, value]) => [Number(colKey), value] as [number, CellValue])]);
 
+    const { resolvedNewRows, generatedPkEdits, generatedCount } = resolveNewRowsWithAutoPrimaryKeys(section);
+
     const stmtOptions: DataGridSaveStatementOptions = {
       databaseType: (connection?.db_type ?? session.databaseType) as DatabaseType | undefined,
       serverVersion: connection?.database_info?.productVersion,
@@ -65,7 +85,7 @@ export async function buildTestSheetImportPlan(session: TestSheetSession, ordere
       rows: section.workingRows,
       dirtyRows: dirtyEntries,
       deletedRows: [...section.deletedRows],
-      newRows: section.newRows,
+      newRows: resolvedNewRows,
       includeDatabaseName: options.includeDatabaseName ?? false,
     };
 
@@ -85,6 +105,7 @@ export async function buildTestSheetImportPlan(session: TestSheetSession, ordere
       keylessGuards: prepared.keylessGuards ?? [],
       boundStatements: prepared.boundStatements,
       executionSchema: prepared.executionSchema,
+      generatedPkEdits: generatedCount > 0 ? generatedPkEdits : undefined,
       validationError: prepared.validationError,
     });
   }
@@ -134,5 +155,144 @@ export async function executeTestSheetImportPlan(session: TestSheetSession, plan
 
   const result = await api.executeInTransaction(session.connectionId, session.database, allStatements, executionSchema, session.catalog, allBoundStatements);
 
+  return { affectedRows: result?.affected_rows ?? 0 };
+}
+
+/**
+ * Builds a single-transaction plan that writes every active row on screen back
+ * to the database (UPDATE first by PK; if not matched or updatable, INSERT).
+ */
+export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orderedSectionIds: string[], connection: ConnectionConfig | undefined, options: { includeDatabaseName?: boolean } = {}): Promise<TestSheetImportPlan> {
+  const byId = new Map(session.sections.map((section) => [section.id, section]));
+  const plans: TestSheetImportSectionPlan[] = [];
+  let totalStatements = 0;
+  let hasValidationError = false;
+
+  for (const sectionId of orderedSectionIds) {
+    const section = byId.get(sectionId);
+    if (!section) continue;
+    const syncCounts = sectionFullSyncRowCount(section);
+    if (syncCounts.total === 0) continue;
+
+    const counts: TestSheetSectionChangeCounts = {
+      updates: Math.max(0, section.workingRows.length - section.deletedRows.length),
+      inserts: section.newRows.length,
+      deletes: section.deletedRows.length,
+      total: syncCounts.total,
+    };
+
+    const tableMeta = section.editability.tableMeta;
+    if (!section.editability.editable || !tableMeta) {
+      hasValidationError = true;
+      plans.push({
+        sectionId: section.id,
+        title: section.title,
+        tableName: tableMeta?.tableName ?? section.title,
+        schema: tableMeta?.schema,
+        counts,
+        statements: [],
+        rollbackStatements: [],
+        keylessGuards: [],
+        validationError: section.editability.reason ?? "This result set is read-only.",
+      });
+      continue;
+    }
+
+    const deletedSet = new Set(section.deletedRows);
+    const activeScreenRows: CellValue[][] = [];
+    for (let rowIdx = 0; rowIdx < section.workingRows.length; rowIdx += 1) {
+      if (deletedSet.has(rowIdx)) continue;
+      const merged = [...(section.workingRows[rowIdx] ?? [])];
+      const dirty = section.dirtyRows[rowIdx];
+      if (dirty) {
+        for (const [colKey, val] of Object.entries(dirty)) {
+          merged[Number(colKey)] = val;
+        }
+      }
+      activeScreenRows.push(merged);
+    }
+
+    const { resolvedNewRows, generatedPkEdits, generatedCount } = resolveNewRowsWithAutoPrimaryKeys(section);
+    for (const row of resolvedNewRows) {
+      activeScreenRows.push(row);
+    }
+
+    const prepared = await api.prepareDataGridUpsertSteps(
+      {
+        databaseType: (connection?.db_type ?? session.databaseType) as DatabaseType | undefined,
+        serverVersion: connection?.database_info?.productVersion,
+        tableMeta,
+        columns: section.columns,
+        sourceColumns: section.editability.sourceColumns,
+        rows: section.workingRows,
+        dirtyRows: [],
+        deletedRows: [...section.deletedRows],
+        newRows: activeScreenRows,
+        includeDatabaseName: options.includeDatabaseName ?? false,
+      },
+      connection?.driver_profile,
+    );
+
+    if (prepared.validationError) {
+      hasValidationError = true;
+    }
+
+    const previewStatements = prepared.steps
+      .map((step) => {
+        if (step.primarySql && step.fallbackInsertSql) {
+          return `${step.primarySql};\n  -- fallback INSERT if not matched:\n  ${step.fallbackInsertSql}`;
+        }
+        if (step.primarySql) return step.primarySql;
+        if (step.existsSql && step.fallbackInsertSql) {
+          return `-- INSERT if not exists (${step.existsSql}):\n${step.fallbackInsertSql}`;
+        }
+        return step.fallbackInsertSql ?? "";
+      })
+      .filter(Boolean);
+
+    totalStatements += prepared.steps.length;
+    plans.push({
+      sectionId: section.id,
+      title: section.title,
+      tableName: tableMeta.tableName,
+      schema: tableMeta.schema,
+      counts,
+      statements: previewStatements,
+      rollbackStatements: [],
+      keylessGuards: [],
+      upsertSteps: prepared.steps,
+      executionSchema: prepared.executionSchema,
+      generatedPkEdits: generatedCount > 0 ? generatedPkEdits : undefined,
+      validationError: prepared.validationError,
+    });
+  }
+
+  return {
+    mode: "full-sync",
+    sections: plans,
+    totalStatements,
+    hasValidationError,
+  };
+}
+
+/**
+ * Executes all full-sync upsert steps across every section inside ONE single
+ * backend database transaction.
+ */
+export async function executeTestSheetFullSyncPlan(session: TestSheetSession, plan: TestSheetImportPlan): Promise<{ affectedRows: number }> {
+  if (plan.hasValidationError) {
+    const firstError = plan.sections.find((sec) => sec.validationError)?.validationError;
+    throw new Error(firstError ?? "Full sync validation failed.");
+  }
+
+  const allSteps = plan.sections.flatMap((sec) => sec.upsertSteps ?? []);
+  if (allSteps.length === 0) {
+    return { affectedRows: 0 };
+  }
+
+  const executionSchemas = new Set(plan.sections.map((sec) => sec.executionSchema).filter((s): s is string => Boolean(s)));
+  const executionSchema = executionSchemas.size === 1 ? [...executionSchemas][0] : session.schema;
+
+  const result = await api.executeUpsertInTransaction(session.connectionId, session.database, allSteps, executionSchema, session.catalog);
   return { affectedRows: result?.affected_rows ?? 0 };
 }

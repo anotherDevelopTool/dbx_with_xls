@@ -1,18 +1,19 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowLeft, ChevronsDownUp, ChevronsUpDown, FileSpreadsheet, GitCompareArrows, Loader2, RefreshCw, Upload } from "@lucide/vue";
+import { ArrowLeft, ChevronsDownUp, ChevronsUpDown, Database, FileSpreadsheet, GitCompareArrows, Loader2, RefreshCw, Upload } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useQueryStore } from "@/stores/queryStore";
 import { useTestSheetStore } from "@/stores/testSheetStore";
 import { useToast } from "@/composables/useToast";
-import { sectionChangeCounts, sessionTotalChangeCount } from "@/lib/testSheet/testSheetImport";
+import { sectionChangeCounts, sessionTotalChangeCount, sessionTotalFullSyncCount } from "@/lib/testSheet/testSheetImport";
 import TestSheetTableSection from "./TestSheetTableSection.vue";
 import TestSheetDiffSection from "./TestSheetDiffSection.vue";
 import TestSheetImportPreviewDialog from "./TestSheetImportPreviewDialog.vue";
 import TestSheetFormatRibbon from "./TestSheetFormatRibbon.vue";
 import type { QueryTab } from "@/types/database";
+import type { TestSheetImportMode } from "@/types/testSheet";
 
 const props = defineProps<{
   tab: QueryTab;
@@ -24,10 +25,17 @@ const queryStore = useQueryStore();
 const testSheetStore = useTestSheetStore();
 
 const importDialogOpen = ref(false);
+const importDialogMode = ref<TestSheetImportMode>("changes");
 const onlyChangedDiff = ref(true);
 
 const session = computed(() => testSheetStore.getSession(props.tab.testSheetSessionId));
 const totalChanges = computed(() => (session.value ? sessionTotalChangeCount(session.value) : 0));
+const totalFullSyncRows = computed(() => (session.value ? sessionTotalFullSyncCount(session.value) : 0));
+
+function openApplyDialog(mode: TestSheetImportMode) {
+  importDialogMode.value = mode;
+  importDialogOpen.value = true;
+}
 
 const diffSummary = computed(() => {
   const s = session.value;
@@ -145,10 +153,23 @@ async function handleReExport() {
               </button>
             </div>
 
-            <Button size="sm" variant="default" class="h-7 gap-1.5 bg-blue-600 px-2.5 text-xs text-white hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600" :disabled="totalChanges === 0 || session.isImporting || session.isExporting" @click="importDialogOpen = true">
+            <Button size="sm" variant="default" class="h-7 gap-1.5 bg-blue-600 px-2.5 text-xs text-white hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600" :disabled="totalChanges === 0 || session.isImporting || session.isExporting" @click="openApplyDialog('changes')">
               <Upload class="h-3.5 w-3.5" />
               {{ t("testSheet.workspaceImportButton") }}
               <span v-if="totalChanges > 0" class="rounded bg-white/20 px-1 text-[10px] tabular-nums">{{ totalChanges }}</span>
+            </Button>
+
+            <Button
+              size="sm"
+              variant="default"
+              class="h-7 gap-1.5 bg-sky-600 px-2.5 text-xs text-white hover:bg-sky-700 dark:bg-sky-500 dark:hover:bg-sky-600"
+              :title="t('testSheet.workspaceFullSyncTooltip')"
+              :disabled="totalFullSyncRows === 0 || session.isImporting || session.isExporting"
+              @click="openApplyDialog('full-sync')"
+            >
+              <Database class="h-3.5 w-3.5" />
+              {{ t("testSheet.workspaceFullSyncButton") }}
+              <span v-if="totalFullSyncRows > 0" class="rounded bg-white/20 px-1 text-[10px] tabular-nums">{{ totalFullSyncRows }}</span>
             </Button>
 
             <Button
@@ -230,7 +251,7 @@ async function handleReExport() {
         </template>
       </div>
 
-      <TestSheetImportPreviewDialog v-model:open="importDialogOpen" :session="session" />
+      <TestSheetImportPreviewDialog v-model:open="importDialogOpen" :session="session" :mode="importDialogMode" />
     </template>
   </div>
 </template>

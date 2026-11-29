@@ -1,16 +1,38 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { Check, ChevronDown, ChevronRight, Code2, Columns3, KeyRound, Lock, Plus, RotateCcw, Search, Trash2, Undo2 } from "@lucide/vue";
+import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronRight, Code2, Columns3, Eraser, KeyRound, Lock, Plus, RotateCcw, Search, Trash2, Undo2 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import CustomContextMenu, { type ContextMenuItem } from "@/components/ui/CustomContextMenu.vue";
+import LightDropdownMenu from "@/components/ui/LightDropdownMenu.vue";
+import DataGridColumnHeader from "@/components/grid/DataGridColumnHeader.vue";
+import { useTheme } from "@/composables/useTheme";
+import { useConnectionStore } from "@/stores/connectionStore";
+import { useSettingsStore } from "@/stores/settingsStore";
 import { useTestSheetStore } from "@/stores/testSheetStore";
-import { parseDataGridClipboard } from "@/lib/dataGrid/dataGridClipboard";
+import { parseDataGridClipboard, rememberDataGridClipboardCopy } from "@/lib/dataGrid/dataGridClipboard";
 import { copyToClipboard } from "@/lib/common/clipboard";
 import { displayCellValue, type CellValue } from "@/lib/dataGrid/cellValue";
+import { createDataGridSortMenuItems, dataGridColumnIsSorted, dataGridSelectedSortMenuValue, type DataGridColumnSortState } from "@/lib/dataGrid/dataGridContextMenu";
+import { reserveDataGridHeaderLine } from "@/lib/dataGrid/dataGridHeaderLayout";
+import type { DataGridSortDirection } from "@/lib/dataGrid/dataGridSort";
+import { resolveSectionColumnsMetadata } from "@/lib/testSheet/testSheetHeader";
 import { sectionChangeCounts } from "@/lib/testSheet/testSheetImport";
-import { expandMatrixForRange, getSectionPrimaryKeyColumnIndexes, isCellInVisualRange, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle, serializeVisualRangeToTsv, testSheetCellStyleToCss, type NormalizedVisualRange } from "@/lib/testSheet/testSheetSelection";
+import {
+  expandMatrixForRange,
+  extractVisualRangeMatrix,
+  getSectionPrimaryKeyColumnIndexes,
+  getSectionWorkingRowOrder,
+  isCellInVisualRange,
+  normalizeVisualRange,
+  readSectionVisualCell,
+  readSectionVisualCellStyle,
+  resolveSectionVisualRow,
+  serializeVisualRangeToTsv,
+  testSheetCellStyleToCss,
+  type NormalizedVisualRange,
+} from "@/lib/testSheet/testSheetSelection";
 import { useToast } from "@/composables/useToast";
 import type { TestSheetSection, TestSheetVisualRange } from "@/types/testSheet";
 
@@ -21,24 +43,29 @@ const props = defineProps<{
 
 const { t } = useI18n();
 const { toast } = useToast();
+const { isDark } = useTheme();
+const connectionStore = useConnectionStore();
+const settingsStore = useSettingsStore();
 const testSheetStore = useTestSheetStore();
 
 const showSql = ref(false);
 const columnsPopoverOpen = ref(false);
 const columnSearchQuery = ref("");
+const openSortMenuCol = ref<number | null>(null);
 const editingCell = ref<{ visRow: number; colIndex: number } | null>(null);
 const editText = ref("");
 const editorInputRef = ref<HTMLInputElement | null>(null);
 const containerRef = ref<HTMLElement | null>(null);
 
 const isDraggingSelection = ref(false);
+const isDraggingRowSelection = ref(false);
 const isDraggingFill = ref(false);
 const fillSourceRange = ref<TestSheetVisualRange | null>(null);
 const fillPreviewRange = ref<TestSheetVisualRange | null>(null);
 
 const contextMenuOpen = ref(false);
 const contextMenuPos = ref({ x: 0, y: 0 });
-const contextTarget = ref<{ kind: "cell" | "column"; visRow: number; visCol: number; colIndex: number } | null>(null);
+const contextTarget = ref<{ kind: "cell" | "column"; visRow: number; visCol: number; colIndex: number; colName?: string; colType?: string } | null>(null);
 
 const counts = computed(() => sectionChangeCounts(props.section));
 const deletedSet = computed(() => new Set(props.section.deletedRows));
@@ -46,14 +73,52 @@ const backendHiddenSet = computed(() => new Set(props.section.hiddenColumnIndexe
 const userHiddenSet = computed(() => new Set(props.section.userHiddenColumnIndexes ?? []));
 const pkColumnSet = computed(() => getSectionPrimaryKeyColumnIndexes(props.section));
 
+const session = computed(() => testSheetStore.getSession(props.sessionId));
+const connectionConfig = computed(() => (session.value ? connectionStore.getConfig(session.value.connectionId) : undefined));
+const showColumnCommentsInHeader = computed(() => settingsStore.editorSettings.showColumnCommentsInHeader);
+const showColumnTypesInHeader = computed(() => settingsStore.editorSettings.showColumnTypesInHeader);
+const showColumnHeaderTooltips = computed(() => settingsStore.editorSettings.showColumnHeaderTooltips !== false);
+const showIndexIndicatorsInHeader = computed(() => settingsStore.editorSettings.showIndexIndicatorsInHeader !== false);
+
+const columnHeaderLabels = computed(() => ({
+  copyColumnName: t("grid.copyColumnName"),
+  copyColumnComment: t("grid.copyColumnComment"),
+  columnName: t("grid.columnName"),
+  columnSource: t("grid.columnSource"),
+  columnType: t("grid.columnType"),
+  columnComment: t("grid.columnComment"),
+  nullable: t("structureEditor.nullable"),
+  yes: t("structureEditor.yes"),
+  no: t("structureEditor.no"),
+  columnIndex: t("grid.tableInfoIndexes"),
+  primaryIndex: t("grid.columnPrimaryIndex"),
+  uniqueIndex: t("grid.columnUniqueIndex"),
+  regularIndex: t("grid.columnRegularIndex"),
+}));
+
+const sortMenuLabels = computed(() => ({
+  databaseAscending: t("grid.sortDatabaseAscending"),
+  databaseDescending: t("grid.sortDatabaseDescending"),
+  currentPageAscending: t("grid.sortAscending"),
+  currentPageDescending: t("grid.sortDescending"),
+  clear: t("grid.clearSort"),
+}));
+
+const resolvedColumnMeta = computed(() =>
+  resolveSectionColumnsMetadata(props.section, pkColumnSet.value, {
+    databaseType: session.value?.databaseType,
+    driverProfile: connectionConfig.value?.driver_profile || connectionConfig.value?.db_type,
+  }),
+);
+
 const selectableColumns = computed(() =>
-  props.section.columns
-    .map((name, index) => ({
-      name,
-      index,
-      type: props.section.columnTypes[index] ?? "",
-      isPk: pkColumnSet.value.has(index),
-      isVisible: !userHiddenSet.value.has(index),
+  resolvedColumnMeta.value
+    .map((meta) => ({
+      ...meta,
+      type: meta.displayType,
+      headerType: showColumnTypesInHeader.value ? meta.displayType : "",
+      headerComment: showColumnCommentsInHeader.value ? (meta.comment ?? "") : "",
+      isVisible: !userHiddenSet.value.has(meta.index),
     }))
     .filter((col) => !backendHiddenSet.value.has(col.index)),
 );
@@ -61,15 +126,100 @@ const selectableColumns = computed(() =>
 const filteredSelectableColumns = computed(() => {
   const q = columnSearchQuery.value.trim().toLowerCase();
   if (!q) return selectableColumns.value;
-  return selectableColumns.value.filter((col) => col.name.toLowerCase().includes(q) || col.type.toLowerCase().includes(q));
+  return selectableColumns.value.filter((col) => col.name.toLowerCase().includes(q) || col.type.toLowerCase().includes(q) || (col.comment?.toLowerCase().includes(q) ?? false));
 });
 
 const visibleColumns = computed(() => selectableColumns.value.filter((col) => col.isVisible));
+const reserveTypeLine = computed(() => reserveDataGridHeaderLine(showColumnTypesInHeader.value, selectableColumns.value, (col) => col.headerType));
+const reserveCommentLine = computed(() => reserveDataGridHeaderLine(showColumnCommentsInHeader.value, selectableColumns.value, (col) => col.headerComment));
+const displayedWorkingRowOrder = computed(() => getSectionWorkingRowOrder(props.section));
 const hasUserHiddenColumns = computed(() => (props.section.userHiddenColumnIndexes?.length ?? 0) > 0);
 const hasNonPkColumns = computed(() => selectableColumns.value.some((col) => !col.isPk));
 
+function currentSortState(): DataGridColumnSortState {
+  return {
+    column: props.section.sortColumn ?? null,
+    columnIndex: props.section.sortColumnIndex ?? null,
+    direction: props.section.sortDirection ?? "asc",
+    mode: "local",
+  };
+}
+
+function isColumnSorted(column: string, colIndex: number): boolean {
+  return dataGridColumnIsSorted(currentSortState(), column, colIndex);
+}
+
+function sortMenuItemsForColumn(column: string, colIndex: number) {
+  return createDataGridSortMenuItems({
+    column,
+    columnIndex: colIndex,
+    state: currentSortState(),
+    databaseSortEnabled: false,
+    labels: sortMenuLabels.value,
+    icons: {
+      database: ArrowUpDown,
+      ascending: ArrowUp,
+      descending: ArrowDown,
+      clear: Eraser,
+    },
+  });
+}
+
+function selectedSortValueForColumn(column: string, colIndex: number): string | undefined {
+  return dataGridSelectedSortMenuValue(currentSortState(), column, colIndex);
+}
+
+function handleSelectSort(value: string, column: string, colIndex: number, columnType?: string) {
+  openSortMenuCol.value = null;
+  if (value === "clear") {
+    testSheetStore.sortSectionColumn(props.sessionId, props.section.id, null, null, null);
+    return;
+  }
+  const [, dir] = value.split("-") as [string, DataGridSortDirection];
+  testSheetStore.sortSectionColumn(props.sessionId, props.section.id, column, colIndex, dir, columnType);
+}
+
+function handleToggleSort(column: string, colIndex: number, columnType?: string) {
+  openSortMenuCol.value = null;
+  const sorted = isColumnSorted(column, colIndex);
+  if (!sorted) {
+    testSheetStore.sortSectionColumn(props.sessionId, props.section.id, column, colIndex, "asc", columnType);
+  } else if (props.section.sortDirection === "asc") {
+    testSheetStore.sortSectionColumn(props.sessionId, props.section.id, column, colIndex, "desc", columnType);
+  } else {
+    testSheetStore.sortSectionColumn(props.sessionId, props.section.id, null, null, null);
+  }
+}
+
+function copyHeaderText(text: string | undefined) {
+  if (!text) return;
+  void copyToClipboard(text);
+  toast(t("grid.copied"), 1500);
+}
+
+function autoFitSectionColumn(colIndex: number, name: string, headerType?: string, headerComment?: string) {
+  const samples: string[] = [name, headerType ?? "", headerComment ?? ""];
+  const limit = Math.min(props.section.workingRows.length, 50);
+  for (let i = 0; i < limit; i += 1) {
+    samples.push(formatCellDisplay(existingCellValue(i, colIndex)));
+  }
+  let maxUnits = 0;
+  for (const s of samples) {
+    let units = 0;
+    for (const ch of s) {
+      units += ch.charCodeAt(0) > 255 ? 1.8 : 1;
+    }
+    if (units > maxUnits) maxUnits = units;
+  }
+  const width = Math.max(120, Math.min(480, Math.ceil(maxUnits * 7.5 + 48)));
+  testSheetStore.setColumnWidth(props.sessionId, props.section.id, colIndex, width);
+}
+
 const visibleColIndexes = computed(() => visibleColumns.value.map((col) => col.index));
-const totalVisualRows = computed(() => props.section.workingRows.length + props.section.newRows.length);
+const totalDataRows = computed(() => props.section.workingRows.length + props.section.newRows.length);
+const hasTrailingBlankRow = computed(() => props.section.editability.editable && props.section.editability.allowInsert);
+const blankRowVisIndex = computed(() => totalDataRows.value);
+const totalVisualRows = computed(() => totalDataRows.value + (hasTrailingBlankRow.value ? 1 : 0));
 
 const currentSelection = computed(() => testSheetStore.getSelectionForSection(props.sessionId, props.section.id));
 
@@ -181,6 +331,7 @@ function isSelectedCell(visRow: number, visCol: number): boolean {
 function isFillHandleCell(visRow: number, visCol: number): boolean {
   const norm = normalizedSelection.value;
   if (!norm || editingCell.value || !props.section.editability.editable) return false;
+  if (hasTrailingBlankRow.value && norm.maxRow >= blankRowVisIndex.value) return false;
   return norm.maxRow === visRow && norm.maxCol === visCol;
 }
 
@@ -224,6 +375,10 @@ function handleCellPointerDown(event: PointerEvent, visRow: number, visCol: numb
 }
 
 function handleCellPointerEnter(visRow: number, visCol: number) {
+  if (isDraggingRowSelection.value && currentSelection.value && visibleColumns.value.length > 0) {
+    setRange(currentSelection.value.anchor.visRow, 0, visRow, visibleColumns.value.length - 1);
+    return;
+  }
   if (isDraggingSelection.value && currentSelection.value) {
     setRange(currentSelection.value.anchor.visRow, currentSelection.value.anchor.visCol, visRow, visCol);
     return;
@@ -249,6 +404,9 @@ function handleCellPointerEnter(visRow: number, visCol: number) {
 function handleGlobalPointerUp() {
   if (isDraggingSelection.value) {
     isDraggingSelection.value = false;
+  }
+  if (isDraggingRowSelection.value) {
+    isDraggingRowSelection.value = false;
   }
   if (isDraggingFill.value) {
     isDraggingFill.value = false;
@@ -283,8 +441,11 @@ function startFillHandleDrag(event: PointerEvent) {
   isDraggingFill.value = true;
 }
 
-function selectEntireRow(event: MouseEvent, visRow: number) {
-  if (visibleColumns.value.length === 0) return;
+function handleRowHeaderPointerDown(event: PointerEvent, visRow: number) {
+  if (event.button !== 0 || visibleColumns.value.length === 0) return;
+  if (editingCell.value) {
+    commitInlineEdit();
+  }
   containerRef.value?.focus({ preventScroll: true });
   const lastCol = visibleColumns.value.length - 1;
   if (event.shiftKey && currentSelection.value) {
@@ -292,12 +453,18 @@ function selectEntireRow(event: MouseEvent, visRow: number) {
   } else {
     setRange(visRow, 0, visRow, lastCol);
   }
+  isDraggingRowSelection.value = true;
+}
+
+function handleRowHeaderPointerEnter(visRow: number) {
+  if (!isDraggingRowSelection.value || !currentSelection.value || visibleColumns.value.length === 0) return;
+  setRange(currentSelection.value.anchor.visRow, 0, visRow, visibleColumns.value.length - 1);
 }
 
 function selectEntireColumn(event: MouseEvent, visCol: number) {
   if (totalVisualRows.value === 0) return;
   containerRef.value?.focus({ preventScroll: true });
-  const lastRow = totalVisualRows.value - 1;
+  const lastRow = totalDataRows.value > 0 ? totalDataRows.value - 1 : 0;
   if (event.shiftKey && currentSelection.value) {
     setRange(0, currentSelection.value.anchor.visCol, lastRow, visCol);
   } else {
@@ -308,14 +475,16 @@ function selectEntireColumn(event: MouseEvent, visCol: number) {
 function selectAllCells() {
   if (totalVisualRows.value === 0 || visibleColumns.value.length === 0) return;
   containerRef.value?.focus({ preventScroll: true });
-  setRange(0, 0, totalVisualRows.value - 1, visibleColumns.value.length - 1);
+  const lastRow = totalDataRows.value > 0 ? totalDataRows.value - 1 : 0;
+  setRange(0, 0, lastRow, visibleColumns.value.length - 1);
 }
 
 function startInlineEdit(visRow: number, visCol: number, seedText?: string) {
   if (!props.section.editability.editable) return;
   const col = visibleColumns.value[visCol];
   if (!col) return;
-  if (visRow < props.section.workingRows.length && deletedSet.value.has(visRow)) return;
+  const resolved = resolveSectionVisualRow(props.section, visRow);
+  if (resolved.kind === "existing" && deletedSet.value.has(resolved.index)) return;
 
   setRange(visRow, visCol, visRow, visCol);
   editingCell.value = { visRow, colIndex: col.index };
@@ -334,14 +503,13 @@ function commitInlineEdit() {
   const target = editingCell.value;
   if (!target) return;
   editingCell.value = null;
-  const existingCount = props.section.workingRows.length;
-  if (target.visRow < existingCount) {
-    const orig = props.section.workingRows[target.visRow]?.[target.colIndex] ?? null;
-    testSheetStore.setCellValue(props.sessionId, props.section.id, target.visRow, target.colIndex, parseEditorInput(editText.value, orig));
+  const resolved = resolveSectionVisualRow(props.section, target.visRow);
+  if (resolved.kind === "existing") {
+    const orig = props.section.workingRows[resolved.index]?.[target.colIndex] ?? null;
+    testSheetStore.setCellValue(props.sessionId, props.section.id, resolved.index, target.colIndex, parseEditorInput(editText.value, orig));
   } else {
-    const newRowIdx = target.visRow - existingCount;
-    const orig = props.section.newRows[newRowIdx]?.[target.colIndex] ?? null;
-    testSheetStore.updateNewRowCell(props.sessionId, props.section.id, newRowIdx, target.colIndex, parseEditorInput(editText.value, orig));
+    const orig = props.section.newRows[resolved.index]?.[target.colIndex] ?? null;
+    testSheetStore.updateNewRowCell(props.sessionId, props.section.id, resolved.index, target.colIndex, parseEditorInput(editText.value, orig));
   }
 }
 
@@ -365,7 +533,9 @@ function moveSelection(deltaRow: number, deltaCol: number, extendRange = false) 
 function copySelectionToClipboard() {
   const norm = normalizedSelection.value;
   if (!norm) return;
+  const matrix = extractVisualRangeMatrix(props.section, visibleColIndexes.value, norm);
   const tsv = serializeVisualRangeToTsv(props.section, visibleColIndexes.value, norm);
+  rememberDataGridClipboardCopy(tsv, matrix);
   void copyToClipboard(tsv);
 }
 
@@ -479,6 +649,10 @@ function handleTablePaste(event: ClipboardEvent) {
   if (startColIdx === undefined) return;
   const applied = testSheetStore.pasteMatrix(props.sessionId, props.section.id, norm.minRow, startColIdx, expanded, visibleColIndexes.value);
   if (applied > 0) {
+    const pastedEndRow = norm.minRow + expanded.length - 1;
+    const pastedWidth = Math.max(1, ...expanded.map((r) => r.length));
+    const pastedEndCol = Math.min(visibleColumns.value.length - 1, norm.minCol + pastedWidth - 1);
+    setRange(norm.minRow, norm.minCol, pastedEndRow, pastedEndCol);
     toast(t("testSheet.pastedCells", { count: applied }), 2000);
   }
 }
@@ -512,10 +686,11 @@ function openCellContextMenu(event: MouseEvent, visRow: number, visCol: number) 
 
 function openColumnContextMenu(event: MouseEvent, colIndex: number, visCol: number) {
   event.preventDefault();
+  const col = visibleColumns.value[visCol];
   if (totalVisualRows.value > 0) {
     setRange(0, visCol, totalVisualRows.value - 1, visCol);
   }
-  contextTarget.value = { kind: "column", visRow: 0, visCol, colIndex };
+  contextTarget.value = { kind: "column", visRow: 0, visCol, colIndex, colName: col?.name, colType: col?.tooltipType || col?.headerType };
   contextMenuPos.value = { x: event.clientX, y: event.clientY };
   contextMenuOpen.value = true;
 }
@@ -524,6 +699,34 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
   const target = contextTarget.value;
   const sel = currentSelection.value;
   if (!target) return [];
+
+  const targetColMeta = resolvedColumnMeta.value[target.colIndex];
+  const colName = target.colName ?? targetColMeta?.name ?? "";
+  const colType = target.colType ?? targetColMeta?.tooltipType ?? targetColMeta?.displayType;
+  const columnSortItems: ContextMenuItem[] = [
+    {
+      label: t("grid.sortAscending"),
+      action: () => {
+        testSheetStore.sortSectionColumn(props.sessionId, props.section.id, colName, target.colIndex, "asc", colType);
+      },
+    },
+    {
+      label: t("grid.sortDescending"),
+      action: () => {
+        testSheetStore.sortSectionColumn(props.sessionId, props.section.id, colName, target.colIndex, "desc", colType);
+      },
+    },
+    ...(isColumnSorted(colName, target.colIndex)
+      ? [
+          {
+            label: t("grid.clearSort"),
+            action: () => {
+              testSheetStore.sortSectionColumn(props.sessionId, props.section.id, null, null, null);
+            },
+          },
+        ]
+      : []),
+  ];
 
   const canHideCol = !pkColumnSet.value.has(target.colIndex);
   const columnVisibilityItems: ContextMenuItem[] = [
@@ -560,15 +763,18 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
   ];
 
   if (target.kind === "column") {
-    return columnVisibilityItems;
+    return [...columnSortItems, ...columnVisibilityItems];
   }
   if (!sel) return columnVisibilityItems;
 
   const editable = props.section.editability.editable;
   const norm = normalizeVisualRange(sel);
-  const multiRows = norm.maxRow > norm.minRow;
-  const isExisting = target.visRow < props.section.workingRows.length;
-  const isDeleted = isExisting && deletedSet.value.has(target.visRow);
+  const isTrailingBlank = target.visRow >= totalDataRows.value;
+  const multiRows = Math.min(norm.maxRow, totalDataRows.value - 1) > norm.minRow;
+  const resolvedTargetRow = resolveSectionVisualRow(props.section, target.visRow);
+  const isExisting = resolvedTargetRow.kind === "existing";
+  const canonicalRowIndex = resolvedTargetRow.index;
+  const isDeleted = isExisting && deletedSet.value.has(canonicalRowIndex);
 
   return [
     {
@@ -620,13 +826,13 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       },
     },
     ...columnVisibilityItems,
-    ...(isExisting && isCellDirty(target.visRow, target.colIndex)
+    ...(isExisting && isCellDirty(canonicalRowIndex, target.colIndex)
       ? [
           {
             label: t("testSheet.contextRevertCell"),
             action: () => {
-              const orig = props.section.workingRows[target.visRow]?.[target.colIndex] ?? null;
-              testSheetStore.setCellValue(props.sessionId, props.section.id, target.visRow, target.colIndex, orig);
+              const orig = props.section.workingRows[canonicalRowIndex]?.[target.colIndex] ?? null;
+              testSheetStore.setCellValue(props.sessionId, props.section.id, canonicalRowIndex, target.colIndex, orig);
             },
           },
         ]
@@ -639,7 +845,7 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
           },
         ]
       : []),
-    ...(editable && (isExisting ? props.section.editability.allowDelete : true)
+    ...(editable && !isTrailingBlank && (isExisting ? props.section.editability.allowDelete : true)
       ? [
           {
             label: multiRows ? t("testSheet.contextDeleteSelectedRows", { count: norm.maxRow - norm.minRow + 1 }) : isExisting ? (isDeleted ? t("testSheet.contextRestoreRow") : t("testSheet.contextDeleteRow")) : t("testSheet.contextRemoveDraftRow"),
@@ -648,9 +854,9 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
               if (multiRows) {
                 testSheetStore.deleteRowsInVisualRange(props.sessionId, props.section.id, sel);
               } else if (isExisting) {
-                testSheetStore.toggleDeleteRow(props.sessionId, props.section.id, target.visRow);
+                testSheetStore.toggleDeleteRow(props.sessionId, props.section.id, canonicalRowIndex);
               } else {
-                testSheetStore.removeNewRow(props.sessionId, props.section.id, target.visRow - props.section.workingRows.length);
+                testSheetStore.removeNewRow(props.sessionId, props.section.id, resolvedTargetRow.index);
                 testSheetStore.clearActiveSelection(props.sessionId);
               }
             },
@@ -660,20 +866,20 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
   ];
 });
 
-function startResizeColumn(startEvent: PointerEvent, colIndex: number, thElement: HTMLElement | null) {
+function startResizeColumn(startEvent: MouseEvent, colIndex: number, thElement: HTMLElement | null) {
   startEvent.preventDefault();
   startEvent.stopPropagation();
   const initialX = startEvent.clientX;
   const initialWidth = props.section.columnWidths?.[colIndex] ?? thElement?.getBoundingClientRect().width ?? 140;
-  const onMove = (moveEvent: PointerEvent) => {
+  const onMove = (moveEvent: MouseEvent) => {
     testSheetStore.setColumnWidth(props.sessionId, props.section.id, colIndex, initialWidth + (moveEvent.clientX - initialX));
   };
   const onUp = () => {
-    window.removeEventListener("pointermove", onMove);
-    window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("mousemove", onMove);
+    window.removeEventListener("mouseup", onUp);
   };
-  window.addEventListener("pointermove", onMove);
-  window.addEventListener("pointerup", onUp);
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", onUp);
 }
 
 function startResizeHeight(startEvent: PointerEvent) {
@@ -766,7 +972,10 @@ function startResizeHeight(startEvent: PointerEvent) {
                     <Check v-if="col.isVisible" class="h-2.5 w-2.5" />
                   </span>
                   <KeyRound v-if="col.isPk" class="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <span class="truncate font-mono text-[11px]" :class="col.isPk ? 'font-semibold' : ''">{{ col.name }}</span>
+                  <div class="flex min-w-0 flex-col">
+                    <span class="truncate font-mono text-[11px]" :class="col.isPk ? 'font-semibold' : ''">{{ col.name }}</span>
+                    <span v-if="col.comment" class="truncate text-[10px] text-muted-foreground">{{ col.comment }}</span>
+                  </div>
                 </div>
                 <div class="flex shrink-0 items-center gap-1">
                   <span v-if="col.isPk" class="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold text-amber-700 dark:text-amber-300">PK</span>
@@ -812,69 +1021,140 @@ function startResizeHeight(startEvent: PointerEvent) {
       <div v-else>
         <div ref="containerRef" tabindex="0" class="relative overflow-auto outline-none select-none" :style="{ height: `${section.heightPx}px` }" @keydown="handleTableKeydown" @paste="handleTablePaste">
           <table class="w-max min-w-full border-collapse text-xs">
-            <thead class="sticky top-0 z-20 bg-muted/95 backdrop-blur-xs shadow-[inset_0_-1px_0_var(--border)]">
+            <thead class="sticky top-0 z-20 shadow-[inset_0_-1px_0_var(--border)]">
               <tr>
-                <th class="sticky left-0 z-30 w-12 min-w-12 border-r bg-muted/95 px-2 py-1.5 text-center font-mono text-[11px] font-medium text-muted-foreground cursor-pointer hover:bg-muted" :title="t('testSheet.selectAllCells')" @click="selectAllCells">#</th>
                 <th
-                  v-for="(col, visCol) in visibleColumns"
-                  :key="col.index"
-                  class="relative min-w-[120px] max-w-[320px] border-r px-2.5 py-1.5 text-left font-medium text-foreground whitespace-nowrap cursor-pointer hover:bg-muted/80"
-                  :class="normalizedSelection && visCol >= normalizedSelection.minCol && visCol <= normalizedSelection.maxCol ? 'bg-primary/10' : ''"
-                  :style="getColumnWidthStyle(col.index)"
-                  @click="selectEntireColumn($event, visCol)"
-                  @contextmenu="openColumnContextMenu($event, col.index, visCol)"
+                  class="sticky left-0 z-30 w-12 min-w-12 border-r bg-[rgb(239,239,239)] dark:bg-[rgb(32,32,34)] px-2 py-1.5 text-center font-mono text-[11px] font-medium text-muted-foreground cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800"
+                  :title="t('testSheet.selectAllCells')"
+                  @click="selectAllCells"
                 >
-                  <div class="flex items-center justify-between gap-2 pr-1">
-                    <span class="flex min-w-0 items-center gap-1">
-                      <KeyRound v-if="col.isPk" class="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
-                      <span class="truncate">{{ col.name }}</span>
-                    </span>
-                    <span v-if="col.type" class="text-[10px] font-normal text-muted-foreground/80">{{ col.type }}</span>
-                  </div>
-                  <div class="absolute top-0 right-0 h-full w-1.5 cursor-col-resize hover:bg-primary/50" @pointerdown="startResizeColumn($event, col.index, ($event.currentTarget as HTMLElement).parentElement)" @click.stop />
+                  #
+                </th>
+                <th v-for="(col, visCol) in visibleColumns" :key="col.index" class="relative min-w-[120px] max-w-[320px] border-r p-0 align-top text-left font-medium text-foreground" :style="getColumnWidthStyle(col.index)">
+                  <DataGridColumnHeader
+                    class="w-full !border-r-0 cursor-pointer"
+                    :name="col.name"
+                    :actual-column-index="col.index"
+                    :visible-column-index="visCol"
+                    :selected="Boolean(normalizedSelection && visCol >= normalizedSelection.minCol && visCol <= normalizedSelection.maxCol)"
+                    :dark="isDark"
+                    :tooltip-disabled="!showColumnHeaderTooltips"
+                    :column-type="col.headerType"
+                    :column-comment="col.headerComment"
+                    :show-type-line="reserveTypeLine"
+                    :show-comment-line="reserveCommentLine"
+                    :tooltip-column-type="col.tooltipType"
+                    :tooltip-column-comment="col.comment"
+                    :tooltip-column-source="col.sourceText"
+                    :column-nullability="col.nullability"
+                    :type-class="col.typeClass"
+                    :copy-column-name-label="columnHeaderLabels.copyColumnName"
+                    :copy-column-comment-label="columnHeaderLabels.copyColumnComment"
+                    :column-name-label="columnHeaderLabels.columnName"
+                    :column-source-label="columnHeaderLabels.columnSource"
+                    :column-type-label="columnHeaderLabels.columnType"
+                    :column-comment-label="columnHeaderLabels.columnComment"
+                    :nullable-label="columnHeaderLabels.nullable"
+                    :yes-label="columnHeaderLabels.yes"
+                    :no-label="columnHeaderLabels.no"
+                    :column-index-label="columnHeaderLabels.columnIndex"
+                    :column-primary-index-label="columnHeaderLabels.primaryIndex"
+                    :column-unique-index-label="columnHeaderLabels.uniqueIndex"
+                    :column-regular-index-label="columnHeaderLabels.regularIndex"
+                    :column-index-kind="showIndexIndicatorsInHeader ? col.indexKind : undefined"
+                    @click="selectEntireColumn($event, visCol)"
+                    @contextmenu="openColumnContextMenu($event, col.index, visCol)"
+                    @resize-start="startResizeColumn($event, col.index, ($event.target as HTMLElement | null)?.closest('th') ?? null)"
+                    @auto-fit="autoFitSectionColumn(col.index, col.name, col.headerType, col.headerComment)"
+                    @copy-name="copyHeaderText(col.name)"
+                    @copy-comment="copyHeaderText(col.comment)"
+                  >
+                    <template #actions>
+                      <LightDropdownMenu
+                        :items="sortMenuItemsForColumn(col.name, col.index)"
+                        :open="openSortMenuCol === col.index"
+                        :selected-value="selectedSortValueForColumn(col.name, col.index)"
+                        check-position="none"
+                        align="end"
+                        content-class="w-max min-w-28 p-0.5"
+                        item-class="gap-1 rounded-none px-1.5 py-0.5 text-xs"
+                        item-icon-class="h-3 w-3"
+                        :match-trigger-width="false"
+                        @update:open="(value: boolean) => (openSortMenuCol = value ? col.index : null)"
+                        @select="(value: string) => handleSelectSort(value, col.name, col.index, col.tooltipType || col.headerType)"
+                      >
+                        <template #trigger="{ open, toggle }">
+                          <button
+                            type="button"
+                            class="flex h-4 w-4 shrink-0 items-center justify-center rounded"
+                            :class="isColumnSorted(col.name, col.index) ? 'bg-primary text-primary-foreground opacity-100 shadow-sm hover:bg-primary/90' : 'text-muted-foreground opacity-80 hover:bg-accent hover:text-foreground'"
+                            :title="t('grid.sortOptions')"
+                            :aria-label="t('grid.sortOptions')"
+                            aria-haspopup="menu"
+                            :aria-expanded="open"
+                            @pointerdown.stop
+                            @mousedown.stop
+                            @click.stop="$event.shiftKey ? handleToggleSort(col.name, col.index, col.tooltipType || col.headerType) : toggle()"
+                            @contextmenu.prevent.stop="toggle"
+                          >
+                            <ArrowUp v-if="isColumnSorted(col.name, col.index) && section.sortDirection === 'asc'" class="h-3 w-3 shrink-0" />
+                            <ArrowDown v-else-if="isColumnSorted(col.name, col.index) && section.sortDirection === 'desc'" class="h-3 w-3 shrink-0" />
+                            <ArrowUpDown v-else class="h-3 w-3 shrink-0" />
+                          </button>
+                        </template>
+                      </LightDropdownMenu>
+                    </template>
+                  </DataGridColumnHeader>
                 </th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(_, rowIndex) in section.workingRows" :key="`row-${rowIndex}`" class="border-b transition-colors hover:bg-muted/20" :class="deletedSet.has(rowIndex) ? 'bg-red-500/10 text-red-700/80 dark:text-red-300/80 line-through' : ''">
+              <tr v-for="(rowIndex, visRow) in displayedWorkingRowOrder" :key="`row-${rowIndex}`" class="border-b transition-colors hover:bg-muted/20" :class="deletedSet.has(rowIndex) ? 'bg-red-500/10 text-red-700/80 dark:text-red-300/80 line-through' : ''">
                 <td
                   class="sticky left-0 z-10 border-r bg-background/95 px-2 py-1 text-center font-mono text-[11px] text-muted-foreground cursor-pointer hover:bg-muted"
-                  :class="[deletedSet.has(rowIndex) ? 'bg-red-500/15 text-red-700 dark:text-red-300 font-semibold' : '', normalizedSelection && rowIndex >= normalizedSelection.minRow && rowIndex <= normalizedSelection.maxRow ? 'bg-primary/10 text-foreground font-medium' : '']"
-                  @click="selectEntireRow($event, rowIndex)"
-                  @contextmenu="openCellContextMenu($event, rowIndex, 0)"
+                  :class="[deletedSet.has(rowIndex) ? 'bg-red-500/15 text-red-700 dark:text-red-300 font-semibold' : '', normalizedSelection && visRow >= normalizedSelection.minRow && visRow <= normalizedSelection.maxRow ? 'bg-primary/10 text-foreground font-medium' : '']"
+                  @pointerdown="handleRowHeaderPointerDown($event, visRow)"
+                  @pointerenter="handleRowHeaderPointerEnter(visRow)"
+                  @contextmenu="openCellContextMenu($event, visRow, 0)"
                 >
                   <span v-if="deletedSet.has(rowIndex)">-</span>
-                  <span v-else>{{ rowIndex + 1 }}</span>
+                  <span v-else>{{ visRow + 1 }}</span>
                 </td>
                 <td
                   v-for="(col, visCol) in visibleColumns"
                   :key="col.index"
                   class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell"
                   :class="[
-                    isFocusCell(rowIndex, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(rowIndex, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '',
-                    isCellInVisualRange(normalizedFillPreview, rowIndex, visCol) ? 'outline-1 outline-dashed outline-primary/70' : '',
-                    isCellDirty(rowIndex, col.index) && !readSectionVisualCellStyle(section, rowIndex, col.index)?.backgroundColor ? 'bg-amber-500/15 dark:bg-amber-500/20' : '',
+                    isFocusCell(visRow, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(visRow, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '',
+                    isCellInVisualRange(normalizedFillPreview, visRow, visCol) ? 'outline-1 outline-dashed outline-primary/70' : '',
+                    isCellDirty(rowIndex, col.index) && !readSectionVisualCellStyle(section, visRow, col.index)?.backgroundColor ? 'bg-amber-500/15 dark:bg-amber-500/20' : '',
                     existingCellValue(rowIndex, col.index) === null ? 'text-muted-foreground/60 italic' : 'text-foreground',
                   ]"
-                  :style="[getColumnWidthStyle(col.index), getCellInlineCss(rowIndex, col.index)]"
+                  :style="[getColumnWidthStyle(col.index), getCellInlineCss(visRow, col.index)]"
                   :title="isCellDirty(rowIndex, col.index) ? `${t('testSheet.baselineValue')}: ${formatCellDisplay(section.baselineRows[rowIndex]?.[col.index] ?? null)}` : formatCellDisplay(existingCellValue(rowIndex, col.index))"
-                  @pointerdown="handleCellPointerDown($event, rowIndex, visCol)"
-                  @pointerenter="handleCellPointerEnter(rowIndex, visCol)"
-                  @dblclick="startInlineEdit(rowIndex, visCol)"
-                  @contextmenu="openCellContextMenu($event, rowIndex, visCol)"
+                  @pointerdown="handleCellPointerDown($event, visRow, visCol)"
+                  @pointerenter="handleCellPointerEnter(visRow, visCol)"
+                  @dblclick="startInlineEdit(visRow, visCol)"
+                  @contextmenu="openCellContextMenu($event, visRow, visCol)"
                 >
                   <span v-if="isCellDirty(rowIndex, col.index)" class="pointer-events-none absolute top-0 right-0 h-0 w-0 border-t-[6px] border-l-[6px] border-t-amber-500 border-l-transparent" />
-                  <input v-if="isCellEditing(rowIndex, col.index)" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
+                  <input v-if="isCellEditing(visRow, col.index)" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
                   <span v-else>{{ formatCellDisplay(existingCellValue(rowIndex, col.index)) }}</span>
-                  <div v-if="isFillHandleCell(rowIndex, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
+                  <div v-if="isFillHandleCell(visRow, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
                 </td>
               </tr>
 
               <tr v-for="(newRow, newIdx) in section.newRows" :key="`new-${newIdx}`" class="border-b bg-emerald-500/10 hover:bg-emerald-500/15">
-                <td class="sticky left-0 z-10 border-r bg-emerald-500/15 px-1.5 py-1 text-center font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer" @click="selectEntireRow($event, section.workingRows.length + newIdx)">
+                <td
+                  class="sticky left-0 z-10 border-r bg-emerald-500/15 px-1.5 py-1 text-center font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                  :class="normalizedSelection && section.workingRows.length + newIdx >= normalizedSelection.minRow && section.workingRows.length + newIdx <= normalizedSelection.maxRow ? 'ring-1 ring-inset ring-primary/50' : ''"
+                  @pointerdown="handleRowHeaderPointerDown($event, section.workingRows.length + newIdx)"
+                  @pointerenter="handleRowHeaderPointerEnter(section.workingRows.length + newIdx)"
+                  @contextmenu="openCellContextMenu($event, section.workingRows.length + newIdx, 0)"
+                >
                   <div class="flex items-center justify-center gap-1">
                     <span>+</span>
-                    <button type="button" class="rounded p-0.5 hover:bg-emerald-500/20" :title="t('testSheet.contextRemoveDraftRow')" @click.stop="testSheetStore.removeNewRow(sessionId, section.id, newIdx)">
+                    <button type="button" class="rounded p-0.5 hover:bg-emerald-500/20" :title="t('testSheet.contextRemoveDraftRow')" @pointerdown.stop @click.stop="testSheetStore.removeNewRow(sessionId, section.id, newIdx)">
                       <Undo2 class="h-2.5 w-2.5" />
                     </button>
                   </div>
@@ -897,6 +1177,34 @@ function startResizeHeight(startEvent: PointerEvent) {
                   <input v-if="isCellEditing(section.workingRows.length + newIdx, col.index)" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
                   <span v-else>{{ formatCellDisplay(newRow[col.index] ?? null) }}</span>
                   <div v-if="isFillHandleCell(section.workingRows.length + newIdx, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
+                </td>
+              </tr>
+
+              <tr v-if="hasTrailingBlankRow" key="trailing-blank" class="border-b bg-muted/10 hover:bg-muted/25">
+                <td
+                  class="sticky left-0 z-10 border-r bg-muted/30 px-2 py-1 text-center font-mono text-[11px] italic text-muted-foreground cursor-pointer hover:bg-muted"
+                  :class="normalizedSelection && blankRowVisIndex >= normalizedSelection.minRow && blankRowVisIndex <= normalizedSelection.maxRow ? 'bg-primary/10 text-primary font-semibold' : ''"
+                  :title="t('testSheet.trailingBlankRowHint')"
+                  @pointerdown="handleRowHeaderPointerDown($event, blankRowVisIndex)"
+                  @pointerenter="handleRowHeaderPointerEnter(blankRowVisIndex)"
+                  @contextmenu="openCellContextMenu($event, blankRowVisIndex, 0)"
+                >
+                  *
+                </td>
+                <td
+                  v-for="(col, visCol) in visibleColumns"
+                  :key="col.index"
+                  class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell text-foreground"
+                  :class="[isFocusCell(blankRowVisIndex, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(blankRowVisIndex, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '']"
+                  :style="getColumnWidthStyle(col.index)"
+                  :title="t('testSheet.trailingBlankRowHint')"
+                  @pointerdown="handleCellPointerDown($event, blankRowVisIndex, visCol)"
+                  @pointerenter="handleCellPointerEnter(blankRowVisIndex, visCol)"
+                  @dblclick="startInlineEdit(blankRowVisIndex, visCol)"
+                  @contextmenu="openCellContextMenu($event, blankRowVisIndex, visCol)"
+                >
+                  <input v-if="isCellEditing(blankRowVisIndex, col.index)" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
+                  <span v-else class="inline-block min-h-[1em]">&nbsp;</span>
                 </td>
               </tr>
             </tbody>
