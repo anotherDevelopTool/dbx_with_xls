@@ -1423,6 +1423,124 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     delete sessions.value[sessionId];
   }
 
+  async function exportSessionToExcelCom(sessionId: string) {
+    const session = sessions.value[sessionId];
+    if (!session) {
+      throw new Error("Test Sheet session not found.");
+    }
+
+    const tables = session.sections
+      .filter((sec) => !sec.error && sec.columns.length > 0)
+      .map((sec) => {
+        const visibleCols = getSectionVisibleColumnIndexes(sec);
+        const pkSet = new Set(getSectionPrimaryKeyColumnIndexes(sec));
+        const deletedSet = new Set(sec.deletedRows);
+        const rowOrder = sec.sortedRowOrder && sec.sortedRowOrder.length === sec.workingRows.length ? sec.sortedRowOrder : sec.workingRows.map((_, idx) => idx);
+
+        const rows: CellValue[][] = [];
+        for (const workingIdx of rowOrder) {
+          if (deletedSet.has(workingIdx)) continue;
+          const baseRow = sec.workingRows[workingIdx] ?? [];
+          const dirty = sec.dirtyRows[workingIdx];
+          rows.push(visibleCols.map((colIdx) => (dirty && Object.prototype.hasOwnProperty.call(dirty, colIdx) ? dirty[colIdx] : (baseRow[colIdx] ?? null))));
+        }
+        for (const newRow of sec.newRows) {
+          rows.push(visibleCols.map((colIdx) => newRow[colIdx] ?? null));
+        }
+
+        return {
+          tableName: sec.editability.tableMeta?.tableName || sec.title,
+          title: sec.title,
+          columns: visibleCols.map((colIdx) => ({
+            name: sec.columns[colIdx],
+            comment: sec.columnComments?.[colIdx],
+            typeLabel: sec.columnTypeLabels?.[colIdx],
+            isPrimaryKey: pkSet.has(colIdx),
+          })),
+          rows,
+        };
+      });
+
+    if (tables.length === 0) {
+      throw new Error("No tables available in Test Sheet to write to Excel.");
+    }
+
+    return api.excelComExport({ tables });
+  }
+
+  async function importFromExcelCom(sessionId: string) {
+    const session = sessions.value[sessionId];
+    if (!session) {
+      throw new Error("Test Sheet session not found.");
+    }
+
+    const hints = session.sections
+      .filter((sec) => !sec.error && sec.columns.length > 0)
+      .map((sec) => {
+        const pkSet = new Set(getSectionPrimaryKeyColumnIndexes(sec));
+        return {
+          sectionId: sec.id,
+          tableName: sec.editability.tableMeta?.tableName || sec.title,
+          title: sec.title,
+          columns: sec.columns.map((name, colIdx) => ({
+            name,
+            comment: sec.columnComments?.[colIdx],
+            typeLabel: sec.columnTypeLabels?.[colIdx],
+            isPrimaryKey: pkSet.has(colIdx),
+          })),
+        };
+      });
+
+    if (hints.length === 0) {
+      throw new Error("No tables available in Test Sheet to match against Excel.");
+    }
+
+    const result = await api.excelComRead({ tables: hints });
+
+    for (const tableRes of result.tables) {
+      const sec = session.sections.find((s) => s.id === tableRes.sectionId);
+      if (!sec) continue;
+
+      pushUndoSnapshot(sec);
+
+      const matchedColIndexes = tableRes.matchedColumns.map((name) => sec.columns.indexOf(name)).filter((idx) => idx >= 0);
+
+      sec.dirtyRows = {};
+      sec.deletedRows = [];
+      sec.newRows = [];
+
+      const commonCount = Math.min(tableRes.rows.length, sec.workingRows.length);
+      for (let r = 0; r < commonCount; r += 1) {
+        const excelRow = tableRes.rows[r] ?? [];
+        const baseRow = sec.workingRows[r] ?? [];
+        const rowEdits: Record<number, CellValue> = {};
+        for (const colIdx of matchedColIndexes) {
+          const incoming = excelRow[colIdx] ?? null;
+          const orig = baseRow[colIdx] ?? null;
+          if (!cellsEqual(orig, incoming)) {
+            rowEdits[colIdx] = incoming;
+          }
+        }
+        if (Object.keys(rowEdits).length > 0) {
+          sec.dirtyRows[r] = rowEdits;
+        }
+      }
+
+      for (let r = commonCount; r < tableRes.rows.length; r += 1) {
+        const excelRow = tableRes.rows[r] ?? [];
+        sec.newRows.push(sec.columns.map((_, colIdx) => excelRow[colIdx] ?? null));
+      }
+
+      for (let r = tableRes.rows.length; r < sec.workingRows.length; r += 1) {
+        sec.deletedRows.push(r);
+      }
+
+      reapplySectionSort(sec);
+    }
+
+    return result;
+  }
+
   return {
     sessions,
     sourceTabToSessionId,
@@ -1465,6 +1583,8 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     diffSession,
     refreshBaseline,
     commitImport,
+    exportSessionToExcelCom,
+    importFromExcelCom,
     closeSession,
   };
 });

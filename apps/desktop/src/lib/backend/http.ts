@@ -1994,6 +1994,14 @@ export async function executeUpsertInTransaction(connectionId: string, database:
   });
 }
 
+export async function excelComExport(request: import("./tauri").ExcelComExportRequest): Promise<import("./tauri").ExcelComExportResult> {
+  return post("/api/query/excel-com-export", request);
+}
+
+export async function excelComRead(request: import("./tauri").ExcelComReadRequest): Promise<import("./tauri").ExcelComReadResult> {
+  return post("/api/query/excel-com-read", request);
+}
+
 export async function beginManualTransaction(_connectionId: string, _database: string, _schema?: string, _catalog?: string): Promise<string> {
   throw new Error("Manual transaction management is only available in the desktop app.");
 }

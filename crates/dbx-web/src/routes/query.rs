@@ -1112,6 +1112,22 @@ pub async fn execute_upsert_in_transaction(
     Ok(Json(result))
 }
 
+pub async fn excel_com_export(
+    Json(req): Json<dbx_core::excel_com::ExcelComExportRequest>,
+) -> Result<Json<dbx_core::excel_com::ExcelComExportResult>, AppError> {
+    tracing::debug!(tables = req.tables.len(), "excel_com_export");
+    let result = dbx_core::excel_com::export_tables_to_active_excel(req).await.map_err(AppError::from)?;
+    Ok(Json(result))
+}
+
+pub async fn excel_com_read(
+    Json(req): Json<dbx_core::excel_com::ExcelComReadRequest>,
+) -> Result<Json<dbx_core::excel_com::ExcelComReadResult>, AppError> {
+    tracing::debug!(tables = req.tables.len(), "excel_com_read");
+    let result = dbx_core::excel_com::read_tables_from_active_excel(req).await.map_err(AppError::from)?;
+    Ok(Json(result))
+}
+
 pub async fn execute_script_with_2pc(
     State(state): State<Arc<WebState>>,
     Json(req): Json<ExecuteBatchRequest>,

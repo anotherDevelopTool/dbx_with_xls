@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowLeft, ChevronsDownUp, ChevronsUpDown, Database, FileSpreadsheet, GitCompareArrows, Loader2, RefreshCw, Upload } from "@lucide/vue";
+import { ArrowDownToLine, ArrowLeft, ArrowUpFromLine, ChevronsDownUp, ChevronsUpDown, Database, FileSpreadsheet, GitCompareArrows, Loader2, RefreshCw, Upload } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useQueryStore } from "@/stores/queryStore";
@@ -27,6 +27,8 @@ const testSheetStore = useTestSheetStore();
 const importDialogOpen = ref(false);
 const importDialogMode = ref<TestSheetImportMode>("changes");
 const onlyChangedDiff = ref(true);
+const isExcelComExporting = ref(false);
+const isExcelComReading = ref(false);
 
 const session = computed(() => testSheetStore.getSession(props.tab.testSheetSessionId));
 const totalChanges = computed(() => (session.value ? sessionTotalChangeCount(session.value) : 0));
@@ -105,6 +107,49 @@ async function handleReExport() {
     await testSheetStore.exportFromQueryTab(session.value.sourceTabId);
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), 5000);
+  }
+}
+
+async function handleExportToExcelCom() {
+  if (!session.value || isExcelComExporting.value) return;
+  isExcelComExporting.value = true;
+  try {
+    const res = await testSheetStore.exportSessionToExcelCom(session.value.id);
+    const key = res.createdNewSheet ? "testSheet.excelComExportSuccessNewSheet" : "testSheet.excelComExportSuccess";
+    toast(
+      t(key, {
+        tables: res.tablesWritten,
+        rows: res.rowsWritten,
+        sheet: res.sheetName,
+        workbook: res.workbookName,
+      }),
+      4000,
+    );
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), 6000);
+  } finally {
+    isExcelComExporting.value = false;
+  }
+}
+
+async function handleReadFromExcelCom() {
+  if (!session.value || isExcelComReading.value) return;
+  isExcelComReading.value = true;
+  try {
+    const res = await testSheetStore.importFromExcelCom(session.value.id);
+    const totalRows = res.tables.reduce((acc, item) => acc + item.rows.length, 0);
+    toast(
+      t("testSheet.excelComReadSuccess", {
+        tables: res.tables.length,
+        rows: totalRows,
+        sheet: res.sheetName,
+      }),
+      4000,
+    );
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), 6000);
+  } finally {
+    isExcelComReading.value = false;
   }
 }
 </script>
@@ -197,6 +242,32 @@ async function handleReExport() {
 
             <Button size="sm" variant="ghost" class="h-7 gap-1 bg-blue-50/70 px-2 text-xs text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:bg-blue-950/35 dark:text-blue-200 dark:hover:bg-blue-900/50" :disabled="session.isExporting" @click="handleReExport">
               {{ t("testSheet.reExport") }}
+            </Button>
+
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-7 gap-1.5 border-emerald-200 bg-emerald-50/80 px-2.5 text-xs text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/35 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
+              :title="t('testSheet.excelComExportTooltip')"
+              :disabled="isExcelComExporting || isExcelComReading || session.isExporting"
+              @click="handleExportToExcelCom"
+            >
+              <Loader2 v-if="isExcelComExporting" class="h-3.5 w-3.5 animate-spin" />
+              <ArrowUpFromLine v-else class="h-3.5 w-3.5" />
+              {{ t("testSheet.excelComExportButton") }}
+            </Button>
+
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-7 gap-1.5 border-emerald-200 bg-emerald-50/80 px-2.5 text-xs text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/35 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
+              :title="t('testSheet.excelComReadTooltip')"
+              :disabled="isExcelComReading || isExcelComExporting || session.isExporting"
+              @click="handleReadFromExcelCom"
+            >
+              <Loader2 v-if="isExcelComReading" class="h-3.5 w-3.5 animate-spin" />
+              <ArrowDownToLine v-else class="h-3.5 w-3.5" />
+              {{ t("testSheet.excelComReadButton") }}
             </Button>
 
             <Button variant="ghost" size="icon" class="h-7 w-7" :title="t('testSheet.expandAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, false)">

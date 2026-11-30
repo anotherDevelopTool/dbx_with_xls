@@ -4,6 +4,7 @@ pub mod admin;
 pub mod ai;
 pub mod cc_switch;
 pub mod data;
+pub mod excel_com;
 pub mod host;
 pub mod observability;
 pub mod persistence;

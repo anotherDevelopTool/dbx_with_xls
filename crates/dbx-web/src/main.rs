@@ -927,6 +927,8 @@ async fn serve() -> Result<(), String> {
         .route("/query/execute-script", post(routes::query::execute_script))
         .route("/query/execute-in-transaction", post(routes::query::execute_in_transaction))
         .route("/query/execute-upsert-in-transaction", post(routes::query::execute_upsert_in_transaction))
+        .route("/query/excel-com-export", post(routes::query::excel_com_export))
+        .route("/query/excel-com-read", post(routes::query::excel_com_read))
         .route("/query/execute-script-2pc", post(routes::query::execute_script_with_2pc))
         .route("/query/analyze-sql-references", post(routes::query::analyze_sql_references))
         .route("/query/find-statement-at-cursor", post(routes::query::find_statement_at_cursor))

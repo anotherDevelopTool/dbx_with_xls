@@ -698,6 +698,20 @@ pub async fn execute_upsert_in_transaction(
     .await
 }
 
+#[tauri::command]
+pub async fn excel_com_export(
+    request: dbx_core::excel_com::ExcelComExportRequest,
+) -> Result<dbx_core::excel_com::ExcelComExportResult, String> {
+    dbx_core::excel_com::export_tables_to_active_excel(request).await
+}
+
+#[tauri::command]
+pub async fn excel_com_read(
+    request: dbx_core::excel_com::ExcelComReadRequest,
+) -> Result<dbx_core::excel_com::ExcelComReadResult, String> {
+    dbx_core::excel_com::read_tables_from_active_excel(request).await
+}
+
 /// Schema Diff deploy entrypoint (legacy command name kept for API compatibility).
 ///
 /// Executes as one single-connection transaction via [`execute_schema_diff_deploy`].

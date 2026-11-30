@@ -1,3 +1,4 @@
+import type { CellValue } from "@/lib/dataGrid/cellValue";
 import type { TransposedMarkdownLabels } from "@/lib/dataGrid/transposedMarkdown";
 import { readSnippetRemoteContentHash } from "@/lib/cloudSync/snippetAutoUploadConfig";
 import type { MongoDeleteId } from "@/lib/mongo/mongoDocumentValues";
@@ -2492,6 +2493,75 @@ export async function executeUpsertInTransaction(connectionId: string, database:
     schema,
     catalog,
   });
+}
+
+export interface ExcelComExportColumn {
+  name: string;
+  comment?: string;
+  typeLabel?: string;
+  isPrimaryKey: boolean;
+}
+
+export interface ExcelComExportTable {
+  tableName: string;
+  title?: string;
+  columns: ExcelComExportColumn[];
+  rows: CellValue[][];
+}
+
+export interface ExcelComExportRequest {
+  tables: ExcelComExportTable[];
+}
+
+export interface ExcelComExportResult {
+  workbookName: string;
+  sheetName: string;
+  createdNewSheet: boolean;
+  tablesWritten: number;
+  rowsWritten: number;
+}
+
+export interface ExcelComReadColumnHint {
+  name: string;
+  comment?: string;
+  typeLabel?: string;
+  isPrimaryKey: boolean;
+}
+
+export interface ExcelComReadTableHint {
+  sectionId: string;
+  tableName: string;
+  title?: string;
+  columns: ExcelComReadColumnHint[];
+}
+
+export interface ExcelComReadRequest {
+  tables: ExcelComReadTableHint[];
+}
+
+export interface ExcelComReadTableResult {
+  sectionId: string;
+  tableName: string;
+  matchedColumns: string[];
+  rows: CellValue[][];
+  headerRow: number;
+  dataStartRow: number;
+  dataColOffset: number;
+}
+
+export interface ExcelComReadResult {
+  workbookName: string;
+  sheetName: string;
+  tables: ExcelComReadTableResult[];
+  unmatchedTables: string[];
+}
+
+export async function excelComExport(request: ExcelComExportRequest): Promise<ExcelComExportResult> {
+  return invoke("excel_com_export", { request });
+}
+
+export async function excelComRead(request: ExcelComReadRequest): Promise<ExcelComReadResult> {
+  return invoke("excel_com_read", { request });
 }
 
 export async function beginManualTransaction(connectionId: string, database: string, schema?: string, catalog?: string): Promise<string> {

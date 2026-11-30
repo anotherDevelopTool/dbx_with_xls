@@ -97,6 +97,9 @@ tempfile = "3"
 # Win32_Security_Cryptography: CryptProtectData/CryptUnprotectData (DPAPI) for
 # the Windows credential-store key recovery mirror (see secret_codec.rs).
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography"] }
+# Win32 COM Automation (IDispatch/VARIANT/SAFEARRAY) for direct Excel.Application interop (see excel_com).
+windows = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_StationsAndDesktops", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.61"
 
 [dev-dependencies]
 dbx-core = { path = ".", default-features = false, features = ["test-support"] }
