@@ -124,6 +124,22 @@ export interface TestSheetSection {
   executionTimeMs: number;
   collapsed: boolean;
   heightPx: number;
+  /** 1-based current page index for paginated SELECT extraction. */
+  page?: number;
+  /** Max rows per page for this section (default 100). */
+  pageSize?: number;
+  /** Whether a subsequent page exists in the DB for this section. */
+  hasMorePages?: boolean;
+  /** True while loading another page for this section. */
+  isLoadingPage?: boolean;
+}
+
+export interface TestSheetExportProgress {
+  totalStatements: number;
+  completedStatements: number;
+  currentTitle: string;
+  startedAt: number;
+  estimatedRemainingMs: number | null;
 }
 
 export interface TestSheetSession {
@@ -139,7 +155,9 @@ export interface TestSheetSession {
   lastDiffAt?: number;
   lastImportAt?: number;
   viewMode: TestSheetViewMode;
+  pageSize?: number;
   isExporting: boolean;
+  exportProgress?: TestSheetExportProgress;
   isDiffing: boolean;
   isImporting: boolean;
   sections: TestSheetSection[];

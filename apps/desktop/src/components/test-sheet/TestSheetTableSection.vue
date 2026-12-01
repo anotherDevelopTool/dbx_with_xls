@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronRight, Code2, Columns3, Eraser, KeyRound, Lock, Plus, RotateCcw, Search, Trash2, Undo2 } from "@lucide/vue";
+import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronLeft, ChevronRight, Code2, Columns3, Eraser, KeyRound, Loader2, Lock, Plus, RotateCcw, Search, Trash2, Undo2 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import CustomContextMenu, { type ContextMenuItem } from "@/components/ui/CustomContextMenu.vue";
@@ -916,6 +916,30 @@ function startResizeHeight(startEvent: PointerEvent) {
         <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums">
           {{ t("testSheet.rowCount", { count: section.workingRows.length }) }}
         </span>
+        <div v-if="(section.page ?? 1) > 1 || section.hasMorePages || section.isLoadingPage" class="flex items-center gap-0.5 rounded border bg-background px-1 py-0.5 text-[10px]">
+          <button
+            type="button"
+            class="inline-flex h-4 w-4 items-center justify-center rounded hover:bg-muted disabled:opacity-40"
+            :title="t('testSheet.prevPageTooltip')"
+            :disabled="(section.page ?? 1) <= 1 || section.isLoadingPage"
+            @click="testSheetStore.loadSectionPage(sessionId, section.id, (section.page ?? 1) - 1)"
+          >
+            <ChevronLeft class="h-3 w-3" />
+          </button>
+          <span class="px-1 font-medium tabular-nums">
+            <Loader2 v-if="section.isLoadingPage" class="inline h-2.5 w-2.5 animate-spin" />
+            <template v-else>P{{ section.page ?? 1 }}</template>
+          </span>
+          <button
+            type="button"
+            class="inline-flex h-4 w-4 items-center justify-center rounded hover:bg-muted disabled:opacity-40"
+            :title="t('testSheet.nextPageTooltip')"
+            :disabled="!section.hasMorePages || section.isLoadingPage"
+            @click="testSheetStore.loadSectionPage(sessionId, section.id, (section.page ?? 1) + 1)"
+          >
+            <ChevronRight class="h-3 w-3" />
+          </button>
+        </div>
         <span class="rounded px-1.5 py-0.5 text-[10px] font-medium" :class="section.editability.editable ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'bg-amber-500/10 text-amber-700 dark:text-amber-300'">
           {{ editabilityHint }}
         </span>

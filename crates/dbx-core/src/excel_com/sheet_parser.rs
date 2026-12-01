@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::{ExcelComReadColumnHint, ExcelComReadTableHint, ExcelComReadTableResult};
+use super::{ExcelComReadColumnHint, ExcelComReadExtraTable, ExcelComReadTableHint, ExcelComReadTableResult};
 
 #[derive(Debug, Clone, Copy)]
 struct ClaimedRegion {
@@ -278,6 +278,207 @@ fn extract_table_at_header(
     Some((result, claimed))
 }
 
+fn is_identifier_like(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 64 {
+        return false;
+    }
+    let mut chars = t.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '-')
+}
+
+fn collect_contiguous_header_span(
+    row: &[Value],
+    start_col: usize,
+    claimed: &[ClaimedRegion],
+    r: usize,
+) -> Vec<(usize, String)> {
+    let mut cols = Vec::new();
+    for c in start_col..row.len() {
+        if claimed.iter().any(|reg| reg.contains(r, c)) {
+            break;
+        }
+        let txt = cell_trimmed_string(&row[c]);
+        if txt.is_empty() {
+            break;
+        }
+        cols.push((c, txt));
+    }
+    cols
+}
+
+fn discover_extra_tables(
+    grid: &[Vec<Value>],
+    claimed: &mut Vec<ClaimedRegion>,
+    hints: &[ExcelComReadTableHint],
+    row_offset_1based: usize,
+    col_offset_1based: usize,
+) -> Vec<ExcelComReadExtraTable> {
+    let mut extras = Vec::new();
+    let is_claimed =
+        |claimed: &[ClaimedRegion], r: usize, c: usize| -> bool { claimed.iter().any(|region| region.contains(r, c)) };
+
+    let mut r = 0usize;
+    while r < grid.len() {
+        let mut c = 0usize;
+        while c < grid[r].len() {
+            if is_claimed(claimed, r, c) {
+                c += 1;
+                continue;
+            }
+            let txt = cell_trimmed_string(&grid[r][c]);
+            if txt.is_empty() {
+                c += 1;
+                continue;
+            }
+
+            // Check if (r, c) is a table banner (1-2 non-empty cells in this row, identifier-like).
+            let row_non_empty: Vec<usize> = grid[r]
+                .iter()
+                .enumerate()
+                .skip(c)
+                .filter(|(col_i, v)| !is_claimed(claimed, r, *col_i) && !is_empty_cell(v))
+                .map(|(col_i, _)| col_i)
+                .collect();
+
+            let mut banner_table_name: Option<String> = None;
+            let mut banner_title: Option<String> = None;
+            let mut header_row_idx: Option<usize> = None;
+            let mut header_start_col = c;
+
+            if row_non_empty.len() <= 2 && is_identifier_like(&txt) {
+                // Probe next 1..=3 rows for a contiguous multi-column header row starting at `c`.
+                let probe_end = (r + 4).min(grid.len());
+                for probe_r in (r + 1)..probe_end {
+                    let span = collect_contiguous_header_span(&grid[probe_r], c, claimed, probe_r);
+                    if span.len() >= 2 {
+                        // If the next row also has >= span.len() identifier-like headers (comment row + physical name row),
+                        // prefer the physical column name row.
+                        let next_span = grid
+                            .get(probe_r + 1)
+                            .map(|nr| collect_contiguous_header_span(nr, c, claimed, probe_r + 1))
+                            .unwrap_or_default();
+                        if next_span.len() >= span.len()
+                            && next_span.iter().all(|(_, name)| is_identifier_like(name))
+                            && !looks_like_type_or_marker_row(&grid[probe_r + 1], (c, c + next_span.len() - 1), &[])
+                        {
+                            header_row_idx = Some(probe_r + 1);
+                        } else {
+                            header_row_idx = Some(probe_r);
+                        }
+                        banner_table_name = Some(txt.clone());
+                        if row_non_empty.len() == 2 {
+                            let title_txt = cell_trimmed_string(&grid[r][row_non_empty[1]]);
+                            if !title_txt.is_empty() {
+                                banner_title = Some(title_txt);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Fallback: standalone header row of >= 2 identifier-like columns without a banner.
+            if header_row_idx.is_none() {
+                let span = collect_contiguous_header_span(&grid[r], c, claimed, r);
+                if span.len() >= 2 && span.iter().all(|(_, name)| is_identifier_like(name)) {
+                    header_row_idx = Some(r);
+                    header_start_col = c;
+                    banner_table_name = Some(format!("excel_table_{}", extras.len() + 1));
+                }
+            }
+
+            let Some(hdr_r) = header_row_idx else {
+                c += 1;
+                continue;
+            };
+
+            let span = collect_contiguous_header_span(&grid[hdr_r], header_start_col, claimed, hdr_r);
+            if span.len() < 2 {
+                c += 1;
+                continue;
+            }
+            let end_col = span.last().map(|(idx, _)| *idx).unwrap_or(header_start_col);
+            let columns: Vec<String> = span.iter().map(|(_, name)| name.clone()).collect();
+
+            // Skip optional type/marker row(s) below the header row.
+            let mut data_start_idx = hdr_r + 1;
+            let mut column_types: Vec<String> = Vec::new();
+            for _ in 0..2 {
+                if let Some(candidate_row) = grid.get(data_start_idx) {
+                    if looks_like_type_or_marker_row(candidate_row, (header_start_col, end_col), &[]) {
+                        if column_types.is_empty() {
+                            column_types = (header_start_col..=end_col)
+                                .map(|col_i| candidate_row.get(col_i).map(cell_trimmed_string).unwrap_or_default())
+                                .collect();
+                        }
+                        data_start_idx += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            let mut rows: Vec<Vec<Value>> = Vec::new();
+            let mut last_row_idx = data_start_idx.saturating_sub(1);
+            for data_r in data_start_idx..grid.len() {
+                let row = &grid[data_r];
+                if (header_start_col..=end_col).any(|col_i| is_claimed(claimed, data_r, col_i)) {
+                    break;
+                }
+                let hits_known_table = (header_start_col..=end_col.min(row.len().saturating_sub(1))).any(|col_i| {
+                    let cell_t = cell_trimmed_string(&row[col_i]);
+                    !cell_t.is_empty() && hints.iter().any(|h| matches_table_name(&cell_t, h))
+                });
+                if hits_known_table {
+                    break;
+                }
+                let all_empty = (header_start_col..=end_col).all(|col_i| row.get(col_i).is_none_or(is_empty_cell));
+                if all_empty {
+                    break;
+                }
+                let out_row: Vec<Value> =
+                    (header_start_col..=end_col).map(|col_i| row.get(col_i).cloned().unwrap_or(Value::Null)).collect();
+                rows.push(out_row);
+                last_row_idx = data_r;
+            }
+
+            // Require at least 1 data row if there was no explicit table banner.
+            if banner_title.is_none() && r == hdr_r && rows.is_empty() {
+                c += 1;
+                continue;
+            }
+
+            claimed.push(ClaimedRegion {
+                top: r,
+                bottom: last_row_idx.max(hdr_r),
+                left: header_start_col,
+                right: end_col,
+            });
+
+            extras.push(ExcelComReadExtraTable {
+                table_name: banner_table_name.unwrap_or_else(|| format!("excel_table_{}", extras.len() + 1)),
+                title: banner_title,
+                columns,
+                column_types,
+                rows,
+                header_row: hdr_r + row_offset_1based,
+                data_start_row: data_start_idx + row_offset_1based,
+                data_col_offset: header_start_col + col_offset_1based,
+            });
+
+            c = end_col + 1;
+        }
+        r += 1;
+    }
+
+    extras
+}
+
 /// Infer table positions and extract rows from a 2D worksheet grid.
 ///
 /// `row_offset_1based` and `col_offset_1based` are the 1-based Excel coordinates of
@@ -287,7 +488,7 @@ pub fn parse_tables_from_grid(
     hints: &[ExcelComReadTableHint],
     row_offset_1based: usize,
     col_offset_1based: usize,
-) -> (Vec<ExcelComReadTableResult>, Vec<String>) {
+) -> (Vec<ExcelComReadTableResult>, Vec<ExcelComReadExtraTable>, Vec<String>) {
     let mut results: Vec<ExcelComReadTableResult> = Vec::new();
     let mut matched_section_ids: HashSet<String> = HashSet::new();
     let mut claimed: Vec<ClaimedRegion> = Vec::new();
@@ -381,10 +582,13 @@ pub fn parse_tables_from_grid(
         }
     }
 
+    // Pass 3: Discover any extra tables in Excel that do not match existing Test Sheet sections.
+    let extra_tables = discover_extra_tables(grid, &mut claimed, hints, row_offset_1based, col_offset_1based);
+
     let unmatched =
         hints.iter().filter(|h| !matched_section_ids.contains(&h.section_id)).map(|h| h.table_name.clone()).collect();
 
-    (results, unmatched)
+    (results, extra_tables, unmatched)
 }
 
 #[cfg(test)]
@@ -434,8 +638,9 @@ mod tests {
             make_hint("s2", "orders", &[("id", Some("int4")), ("amount", Some("numeric"))]),
         ];
 
-        let (tables, unmatched) = parse_tables_from_grid(&grid, &hints, 1, 1);
+        let (tables, extra_tables, unmatched) = parse_tables_from_grid(&grid, &hints, 1, 1);
         assert!(unmatched.is_empty());
+        assert!(extra_tables.is_empty());
         assert_eq!(tables.len(), 2);
 
         // users started at row 2 (0-based 1), col C (0-based 2 -> 1-based 3)
@@ -461,9 +666,33 @@ mod tests {
         let grid = vec![vec![json!(null), json!("id"), json!("name")], vec![json!(null), json!(10), json!("Charlie")]];
         let hints = vec![make_hint("s1", "users", &[("id", None), ("name", None)])];
 
-        let (tables, unmatched) = parse_tables_from_grid(&grid, &hints, 1, 1);
+        let (tables, extra_tables, unmatched) = parse_tables_from_grid(&grid, &hints, 1, 1);
         assert!(unmatched.is_empty());
+        assert!(extra_tables.is_empty());
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].rows, vec![vec![json!(10), json!("Charlie")]]);
+    }
+
+    #[test]
+    fn discovers_extra_tables_not_present_in_test_sheet_hints() {
+        let grid = vec![
+            vec![json!(null), json!("products"), json!("Product Catalog"), json!(null)],
+            vec![json!(null), json!("sku"), json!("title"), json!("price")],
+            vec![json!(null), json!("varchar(32)"), json!("varchar(128)"), json!("numeric(10,2)")],
+            vec![json!(null), json!("SKU-01"), json!("Keyboard"), json!(199)],
+            vec![json!(null), json!("SKU-02"), json!("Mouse"), json!(89)],
+        ];
+        let hints = vec![make_hint("s1", "users", &[("id", None), ("name", None)])];
+
+        let (tables, extra_tables, unmatched) = parse_tables_from_grid(&grid, &hints, 1, 1);
+        assert!(tables.is_empty());
+        assert_eq!(unmatched, vec!["users".to_string()]);
+        assert_eq!(extra_tables.len(), 1);
+        assert_eq!(extra_tables[0].table_name, "products");
+        assert_eq!(extra_tables[0].title.as_deref(), Some("Product Catalog"));
+        assert_eq!(extra_tables[0].columns, vec!["sku", "title", "price"]);
+        assert_eq!(extra_tables[0].column_types, vec!["varchar(32)", "varchar(128)", "numeric(10,2)"]);
+        assert_eq!(extra_tables[0].rows.len(), 2);
+        assert_eq!(extra_tables[0].rows[0], vec![json!("SKU-01"), json!("Keyboard"), json!(199)]);
     }
 }

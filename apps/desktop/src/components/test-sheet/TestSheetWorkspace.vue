@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowDownToLine, ArrowLeft, ArrowUpFromLine, ChevronsDownUp, ChevronsUpDown, Database, FileSpreadsheet, GitCompareArrows, Loader2, RefreshCw, Upload } from "@lucide/vue";
+import { ArrowLeft, BookmarkCheck, ChevronsDownUp, ChevronsUpDown, DatabaseZap, FileSpreadsheet, GitCompareArrows, Loader2, RotateCw, Upload } from "@lucide/vue";
+import ExcelActionIcon from "@/components/icons/ExcelActionIcon.vue";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useQueryStore } from "@/stores/queryStore";
@@ -132,15 +133,43 @@ async function handleExportToExcelCom() {
   }
 }
 
+const pageSizeOptions = [50, 100, 200, 500, 1000];
+
+const selectedPageSize = computed({
+  get: () => session.value?.pageSize ?? 100,
+  set: (val: number) => {
+    if (!session.value) return;
+    void testSheetStore.setSessionPageSize(session.value.id, Number(val)).catch((err) => {
+      toast(err instanceof Error ? err.message : String(err), 5000);
+    });
+  },
+});
+
+const exportProgressPercent = computed(() => {
+  const prog = session.value?.exportProgress;
+  if (!prog || prog.totalStatements <= 0) return 0;
+  return Math.min(100, Math.round((prog.completedStatements / prog.totalStatements) * 100));
+});
+
+function formatRemainingEta(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || ms <= 0) return "";
+  const secs = Math.max(1, Math.ceil(ms / 1000));
+  if (secs < 60) return `~${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `~${mins}m ${rem}s`;
+}
+
 async function handleReadFromExcelCom() {
   if (!session.value || isExcelComReading.value) return;
   isExcelComReading.value = true;
   try {
     const res = await testSheetStore.importFromExcelCom(session.value.id);
-    const totalRows = res.tables.reduce((acc, item) => acc + item.rows.length, 0);
+    const totalTables = res.tables.length + (res.extraTables?.length ?? 0);
+    const totalRows = res.tables.reduce((acc, item) => acc + item.rows.length, 0) + (res.extraTables ?? []).reduce((acc, item) => acc + item.rows.length, 0);
     toast(
       t("testSheet.excelComReadSuccess", {
-        tables: res.tables.length,
+        tables: totalTables,
         rows: totalRows,
         sheet: res.sheetName,
       }),
@@ -198,76 +227,101 @@ async function handleReadFromExcelCom() {
               </button>
             </div>
 
-            <Button size="sm" variant="default" class="h-7 gap-1.5 bg-blue-600 px-2.5 text-xs text-white hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600" :disabled="totalChanges === 0 || session.isImporting || session.isExporting" @click="openApplyDialog('changes')">
+            <div class="flex h-7 items-center gap-1 rounded-md border bg-background px-1.5 text-[11px]" :title="t('testSheet.pageSizeTooltip')">
+              <span class="text-muted-foreground">{{ t("testSheet.pageSizeLabel") }}</span>
+              <select v-model.number="selectedPageSize" class="bg-transparent font-medium text-foreground outline-none cursor-pointer tabular-nums" :disabled="session.isExporting" :aria-label="t('testSheet.pageSizeTooltip')">
+                <option v-for="opt in pageSizeOptions" :key="opt" :value="opt">{{ opt }}</option>
+              </select>
+            </div>
+
+            <Button
+              size="sm"
+              variant="default"
+              class="h-7 gap-1 bg-blue-600 px-2 text-xs text-white hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600"
+              :title="t('testSheet.workspaceImportTooltip')"
+              :aria-label="t('testSheet.workspaceImportButton')"
+              :disabled="totalChanges === 0 || session.isImporting || session.isExporting"
+              @click="openApplyDialog('changes')"
+            >
               <Upload class="h-3.5 w-3.5" />
-              {{ t("testSheet.workspaceImportButton") }}
               <span v-if="totalChanges > 0" class="rounded bg-white/20 px-1 text-[10px] tabular-nums">{{ totalChanges }}</span>
             </Button>
 
             <Button
               size="sm"
               variant="default"
-              class="h-7 gap-1.5 bg-sky-600 px-2.5 text-xs text-white hover:bg-sky-700 dark:bg-sky-500 dark:hover:bg-sky-600"
+              class="h-7 gap-1 bg-sky-600 px-2 text-xs text-white hover:bg-sky-700 dark:bg-sky-500 dark:hover:bg-sky-600"
               :title="t('testSheet.workspaceFullSyncTooltip')"
+              :aria-label="t('testSheet.workspaceFullSyncButton')"
               :disabled="totalFullSyncRows === 0 || session.isImporting || session.isExporting"
               @click="openApplyDialog('full-sync')"
             >
-              <Database class="h-3.5 w-3.5" />
-              {{ t("testSheet.workspaceFullSyncButton") }}
+              <DatabaseZap class="h-3.5 w-3.5" />
               <span v-if="totalFullSyncRows > 0" class="rounded bg-white/20 px-1 text-[10px] tabular-nums">{{ totalFullSyncRows }}</span>
             </Button>
 
             <Button
-              size="sm"
+              size="icon"
               variant="outline"
-              class="h-7 gap-1.5 border-blue-200 bg-blue-50/90 px-2.5 text-xs text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-200 dark:hover:bg-blue-900/60"
+              class="h-7 w-7 border-blue-200 bg-blue-50/90 text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-200 dark:hover:bg-blue-900/60"
+              :title="t('testSheet.workspaceDiffTooltip')"
+              :aria-label="t('testSheet.workspaceDiffButton')"
               :disabled="session.isDiffing || session.isExporting"
               @click="handleDiff"
             >
               <Loader2 v-if="session.isDiffing" class="h-3.5 w-3.5 animate-spin" />
               <GitCompareArrows v-else class="h-3.5 w-3.5" />
-              {{ t("testSheet.workspaceDiffButton") }}
             </Button>
 
             <Button
-              size="sm"
+              size="icon"
               variant="outline"
-              class="h-7 gap-1.5 border-blue-200 bg-blue-50/90 px-2.5 text-xs text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-200 dark:hover:bg-blue-900/60"
+              class="h-7 w-7 border-blue-200 bg-blue-50/90 text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-200 dark:hover:bg-blue-900/60"
+              :title="t('testSheet.refreshBaselineTooltip')"
+              :aria-label="t('testSheet.refreshBaseline')"
               :disabled="session.isDiffing || session.isExporting"
               @click="handleRefreshBaseline"
             >
-              <RefreshCw class="h-3.5 w-3.5" />
-              {{ t("testSheet.refreshBaseline") }}
-            </Button>
-
-            <Button size="sm" variant="ghost" class="h-7 gap-1 bg-blue-50/70 px-2 text-xs text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:bg-blue-950/35 dark:text-blue-200 dark:hover:bg-blue-900/50" :disabled="session.isExporting" @click="handleReExport">
-              {{ t("testSheet.reExport") }}
+              <BookmarkCheck class="h-3.5 w-3.5" />
             </Button>
 
             <Button
-              size="sm"
+              size="icon"
+              variant="ghost"
+              class="h-7 w-7 bg-blue-50/70 text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:bg-blue-950/35 dark:text-blue-200 dark:hover:bg-blue-900/50"
+              :title="t('testSheet.reExportTooltip')"
+              :aria-label="t('testSheet.reExport')"
+              :disabled="session.isExporting"
+              @click="handleReExport"
+            >
+              <Loader2 v-if="session.isExporting" class="h-3.5 w-3.5 animate-spin" />
+              <RotateCw v-else class="h-3.5 w-3.5" />
+            </Button>
+
+            <Button
+              size="icon"
               variant="outline"
-              class="h-7 gap-1.5 border-emerald-200 bg-emerald-50/80 px-2.5 text-xs text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/35 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
+              class="h-7 w-7 border-emerald-200 bg-emerald-50/80 text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/35 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
               :title="t('testSheet.excelComExportTooltip')"
+              :aria-label="t('testSheet.excelComExportButton')"
               :disabled="isExcelComExporting || isExcelComReading || session.isExporting"
               @click="handleExportToExcelCom"
             >
               <Loader2 v-if="isExcelComExporting" class="h-3.5 w-3.5 animate-spin" />
-              <ArrowUpFromLine v-else class="h-3.5 w-3.5" />
-              {{ t("testSheet.excelComExportButton") }}
+              <ExcelActionIcon v-else direction="export" class="h-4 w-4" />
             </Button>
 
             <Button
-              size="sm"
+              size="icon"
               variant="outline"
-              class="h-7 gap-1.5 border-emerald-200 bg-emerald-50/80 px-2.5 text-xs text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/35 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
+              class="h-7 w-7 border-emerald-200 bg-emerald-50/80 text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/35 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
               :title="t('testSheet.excelComReadTooltip')"
+              :aria-label="t('testSheet.excelComReadButton')"
               :disabled="isExcelComReading || isExcelComExporting || session.isExporting"
               @click="handleReadFromExcelCom"
             >
               <Loader2 v-if="isExcelComReading" class="h-3.5 w-3.5 animate-spin" />
-              <ArrowDownToLine v-else class="h-3.5 w-3.5" />
-              {{ t("testSheet.excelComReadButton") }}
+              <ExcelActionIcon v-else direction="import" class="h-4 w-4" />
             </Button>
 
             <Button variant="ghost" size="icon" class="h-7 w-7" :title="t('testSheet.expandAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, false)">
@@ -301,6 +355,26 @@ async function handleReadFromExcelCom() {
               <Switch v-model="onlyChangedDiff" />
               <span>{{ t("testSheet.onlyChanges") }}</span>
             </label>
+          </div>
+        </div>
+        <div v-if="session.isExporting && session.exportProgress" class="space-y-1 rounded border border-blue-200/80 bg-blue-50/60 px-2.5 py-1.5 text-[11px] dark:border-blue-800/50 dark:bg-blue-950/30">
+          <div class="flex items-center justify-between gap-2">
+            <span class="flex items-center gap-1.5 font-medium text-blue-700 dark:text-blue-200">
+              <Loader2 class="h-3 w-3 animate-spin" />
+              {{
+                t("testSheet.extractProgressLabel", {
+                  completed: session.exportProgress.completedStatements,
+                  total: session.exportProgress.totalStatements,
+                  title: session.exportProgress.currentTitle || "-",
+                })
+              }}
+            </span>
+            <span v-if="formatRemainingEta(session.exportProgress.estimatedRemainingMs)" class="tabular-nums text-muted-foreground">
+              {{ t("testSheet.extractEta", { eta: formatRemainingEta(session.exportProgress.estimatedRemainingMs) }) }}
+            </span>
+          </div>
+          <div class="h-1.5 w-full overflow-hidden rounded-full bg-blue-200/70 dark:bg-blue-900/50">
+            <div class="h-full bg-blue-600 transition-all duration-200 dark:bg-blue-400" :style="{ width: `${exportProgressPercent}%` }" />
           </div>
         </div>
       </div>

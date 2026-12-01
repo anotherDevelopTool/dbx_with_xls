@@ -99,10 +99,30 @@ pub struct ExcelComReadTableResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExcelComReadExtraTable {
+    pub table_name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub column_types: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    /// 1-based Excel row index where the column header was detected.
+    pub header_row: usize,
+    /// 1-based Excel row index where data rows start.
+    pub data_start_row: usize,
+    /// 1-based Excel column index where the table starts.
+    pub data_col_offset: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExcelComReadResult {
     pub workbook_name: String,
     pub sheet_name: String,
     pub tables: Vec<ExcelComReadTableResult>,
+    #[serde(default)]
+    pub extra_tables: Vec<ExcelComReadExtraTable>,
     pub unmatched_tables: Vec<String>,
 }
 
@@ -131,10 +151,6 @@ pub async fn export_tables_to_active_excel(request: ExcelComExportRequest) -> Re
 /// Read table data from the currently active Excel workbook's active sheet using elastic
 /// table-position and header inference.
 pub async fn read_tables_from_active_excel(request: ExcelComReadRequest) -> Result<ExcelComReadResult, String> {
-    if request.tables.is_empty() {
-        return Err("NO_TABLES_TO_MATCH: No Test Sheet tables provided for Excel matching.".to_string());
-    }
-
     #[cfg(windows)]
     {
         tokio::task::spawn_blocking(move || win_com::read_tables_from_active_excel_sta(&request))

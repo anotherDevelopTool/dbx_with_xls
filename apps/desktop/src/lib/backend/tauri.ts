@@ -2549,10 +2549,22 @@ export interface ExcelComReadTableResult {
   dataColOffset: number;
 }
 
+export interface ExcelComReadExtraTable {
+  tableName: string;
+  title?: string;
+  columns: string[];
+  columnTypes: string[];
+  rows: CellValue[][];
+  headerRow: number;
+  dataStartRow: number;
+  dataColOffset: number;
+}
+
 export interface ExcelComReadResult {
   workbookName: string;
   sheetName: string;
   tables: ExcelComReadTableResult[];
+  extraTables: ExcelComReadExtraTable[];
   unmatchedTables: string[];
 }
 

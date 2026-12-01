@@ -774,12 +774,12 @@ pub fn read_tables_from_active_excel_sta(request: &ExcelComReadRequest) -> Resul
         return Err(format!("EXCEL_SHEET_EMPTY: Worksheet '{sheet_name}' in '{workbook_name}' has no data."));
     }
 
-    let (tables, unmatched_tables) = parse_tables_from_grid(&grid, &request.tables, start_row, start_col);
-    if tables.is_empty() {
+    let (tables, extra_tables, unmatched_tables) = parse_tables_from_grid(&grid, &request.tables, start_row, start_col);
+    if tables.is_empty() && extra_tables.is_empty() {
         return Err(format!(
             "NO_MATCHED_TABLES_IN_SHEET: Could not infer any matching Test Sheet tables in '{sheet_name}'."
         ));
     }
 
-    Ok(ExcelComReadResult { workbook_name, sheet_name, tables, unmatched_tables })
+    Ok(ExcelComReadResult { workbook_name, sheet_name, tables, extra_tables, unmatched_tables })
 }

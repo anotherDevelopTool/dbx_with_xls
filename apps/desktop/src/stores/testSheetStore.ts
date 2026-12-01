@@ -62,6 +62,7 @@ function cloneDirtyRows(source: Record<number, Record<number, CellValue>>): Reco
 }
 
 interface SectionUndoSnapshot {
+  workingRows: CellValue[][];
   dirtyRows: Record<number, Record<number, CellValue>>;
   deletedRows: number[];
   newRows: CellValue[][];
@@ -70,6 +71,14 @@ interface SectionUndoSnapshot {
 }
 
 const MAX_UNDO_HISTORY = 50;
+const DEFAULT_TEST_SHEET_PAGE_SIZE = 100;
+
+function normalizeTestSheetPageSize(value?: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
+    return DEFAULT_TEST_SHEET_PAGE_SIZE;
+  }
+  return Math.min(5000, Math.max(10, Math.floor(value)));
+}
 
 function editableSourcesFromAnalysis(analysis: EditableQueryInfo): EditableQuerySource[] {
   if (analysis.sources?.length) return analysis.sources;
@@ -510,6 +519,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
 
   function captureSnapshot(section: TestSheetSection): SectionUndoSnapshot {
     return {
+      workingRows: cloneRows(section.workingRows),
       dirtyRows: cloneDirtyRows(section.dirtyRows),
       deletedRows: [...section.deletedRows],
       newRows: cloneRows(section.newRows),
@@ -519,6 +529,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
   }
 
   function restoreSnapshot(section: TestSheetSection, snapshot: SectionUndoSnapshot) {
+    section.workingRows = cloneRows(snapshot.workingRows);
     section.dirtyRows = cloneDirtyRows(snapshot.dirtyRows);
     section.deletedRows = [...snapshot.deletedRows];
     section.newRows = cloneRows(snapshot.newRows);
@@ -1092,7 +1103,66 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     return firstTabular ?? results[results.length - 1] ?? { columns: [], rows: [], affected_rows: 0, execution_time_ms: 0 };
   }
 
-  async function exportFromQueryTab(sourceTabId: string, sqlOverride?: string): Promise<TestSheetSession | null> {
+  async function fetchPaginatedStatementPage(
+    connectionId: string,
+    database: string,
+    sql: string,
+    effectiveDbType: DatabaseType | undefined,
+    schema: string | undefined,
+    catalog: string | undefined,
+    page: number,
+    pageSize: number,
+    timeoutSecs: number,
+  ): Promise<{ result: QueryResult; hasMorePages: boolean }> {
+    let sqlToRun = sql;
+    let stripRowNumCol: string | undefined;
+
+    try {
+      const plan = await api.prepareQueryPaginationExecutionPlan({
+        sql,
+        queryBaseSql: sql,
+        databaseType: effectiveDbType,
+        pagination: { limit: pageSize, offset: Math.max(0, (page - 1) * pageSize) },
+        useAgentCursor: false,
+      });
+      if (!plan.paginationError && (plan.pageProbeSql || plan.sqlToExecute)) {
+        sqlToRun = plan.pageProbeSql || plan.sqlToExecute;
+        stripRowNumCol = plan.paginationRowNumberColumn;
+      }
+    } catch {
+      // Fallback to direct statement execution capped at pageSize + 1.
+    }
+
+    const raw = await executeSingleStatement(connectionId, database, sqlToRun, schema, catalog, timeoutSecs, pageSize + 1);
+    const hasMorePages = raw.rows.length > pageSize || Boolean(raw.has_more) || Boolean(raw.truncated);
+    let columns = [...raw.columns];
+    let columnTypes = [...(raw.column_types ?? [])];
+    let hiddenColumnIndexes = [...(raw.hidden_column_indexes ?? [])];
+    let rows = raw.rows.slice(0, pageSize);
+
+    if (stripRowNumCol) {
+      const stripIdx = columns.indexOf(stripRowNumCol);
+      if (stripIdx >= 0) {
+        columns = columns.filter((_, idx) => idx !== stripIdx);
+        columnTypes = columnTypes.filter((_, idx) => idx !== stripIdx);
+        hiddenColumnIndexes = hiddenColumnIndexes.filter((idx) => idx !== stripIdx).map((idx) => (idx > stripIdx ? idx - 1 : idx));
+        rows = rows.map((row) => row.filter((_, idx) => idx !== stripIdx));
+      }
+    }
+
+    return {
+      result: {
+        ...raw,
+        columns,
+        column_types: columnTypes,
+        hidden_column_indexes: hiddenColumnIndexes,
+        rows,
+      },
+      hasMorePages,
+    };
+  }
+
+  async function exportFromQueryTab(sourceTabId: string, sqlOverride?: string, pageSizeOverride?: number): Promise<TestSheetSession | null> {
     const queryStore = useQueryStore();
     const connectionStore = useConnectionStore();
     const settingsStore = useSettingsStore();
@@ -1109,9 +1179,12 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     if (statements.length === 0) return null;
 
     const existingSessionId = sourceTabToSessionId.value[sourceTabId];
-    const sessionId = existingSessionId && sessions.value[existingSessionId] ? existingSessionId : uuid();
+    const existingSession = existingSessionId ? sessions.value[existingSessionId] : undefined;
+    const sessionId = existingSession ? existingSessionId! : uuid();
+    const pageSize = normalizeTestSheetPageSize(pageSizeOverride ?? existingSession?.pageSize);
     const executionDatabase = sourceTab.database || conn.database || "";
     const executionSchema = connectionQueryExecutionSchema(conn, executionDatabase, sourceTab.schema, false);
+    const startedAt = Date.now();
 
     const rawSession: TestSheetSession = {
       id: sessionId,
@@ -1122,9 +1195,17 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       schema: executionSchema,
       catalog: sourceTab.catalog,
       databaseType: effectiveDbType,
-      exportedAt: Date.now(),
+      exportedAt: startedAt,
       viewMode: "sheet",
+      pageSize,
       isExporting: true,
+      exportProgress: {
+        totalStatements: statements.length,
+        completedStatements: 0,
+        currentTitle: statements[0]?.title ?? "",
+        startedAt,
+        estimatedRemainingMs: null,
+      },
       isDiffing: false,
       isImporting: false,
       sections: [],
@@ -1141,14 +1222,15 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       });
 
       const timeoutSecs = queryTimeoutSecsForConnection(conn, settingsStore.editorSettings.globalQueryTimeoutSecs);
-      const maxRows = effectiveQueryResultMaxRows(settingsStore.editorSettings.queryResultMaxRowsEnabled, settingsStore.editorSettings.queryResultMaxRows);
-
-      const previousSections = existingSessionId ? (sessions.value[existingSessionId]?.sections ?? []) : [];
+      const previousSections = existingSession?.sections ?? [];
       const builtSections: TestSheetSection[] = [];
       for (const stmt of statements) {
+        if (session.exportProgress) {
+          session.exportProgress.currentTitle = stmt.title;
+        }
         const prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.sql, conn, effectiveDbType, executionDatabase);
         try {
-          const result = await executeSingleStatement(sourceTab.connectionId, executionDatabase, prepared.executedSql, executionSchema, sourceTab.catalog, timeoutSecs, maxRows);
+          const { result, hasMorePages } = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs);
           const resolvedMeta = await prepared.editabilityPromise(result);
           const editability = resolvedMeta.editability;
           const baselineRows = cloneRows(result.rows as CellValue[][]);
@@ -1183,6 +1265,9 @@ export const useTestSheetStore = defineStore("testSheet", () => {
             executionTimeMs: result.execution_time_ms ?? 0,
             collapsed: false,
             heightPx: Math.min(340, Math.max(180, 68 + result.rows.length * 30)),
+            page: 1,
+            pageSize,
+            hasMorePages,
           };
           if (prevSec && prevSec.columns.join("\0") === columns.join("\0") && prevSec.userHiddenColumnIndexes?.length) {
             const backendHidden = new Set(hiddenColumnIndexes);
@@ -1215,15 +1300,71 @@ export const useTestSheetStore = defineStore("testSheet", () => {
             executionTimeMs: 0,
             collapsed: false,
             heightPx: 180,
+            page: 1,
+            pageSize,
+            hasMorePages: false,
           });
         }
+
+        const completed = builtSections.length;
+        const elapsedMs = Date.now() - startedAt;
+        const avgPerStmt = completed > 0 ? elapsedMs / completed : 0;
+        const remaining = statements.length - completed;
+        session.exportProgress = {
+          totalStatements: statements.length,
+          completedStatements: completed,
+          currentTitle: stmt.title,
+          startedAt,
+          estimatedRemainingMs: remaining > 0 ? Math.round(avgPerStmt * remaining) : 0,
+        };
+        session.sections = [...builtSections];
       }
-      session.sections = builtSections;
       session.exportedAt = Date.now();
       return session;
     } finally {
       session.isExporting = false;
+      session.exportProgress = undefined;
     }
+  }
+
+  async function loadSectionPage(sessionId: string, sectionId: string, targetPage: number): Promise<void> {
+    const session = sessions.value[sessionId];
+    const sec = session?.sections.find((s) => s.id === sectionId);
+    if (!session || !sec || sec.isLoadingPage || targetPage < 1) return;
+
+    const connectionStore = useConnectionStore();
+    const settingsStore = useSettingsStore();
+    const conn = connectionStore.getConfig(session.connectionId);
+    const timeoutSecs = queryTimeoutSecsForConnection(conn, settingsStore.editorSettings.globalQueryTimeoutSecs);
+    const pageSize = normalizeTestSheetPageSize(sec.pageSize ?? session.pageSize);
+
+    sec.isLoadingPage = true;
+    try {
+      const { result, hasMorePages } = await fetchPaginatedStatementPage(session.connectionId, session.database, sec.executedSql, session.databaseType, session.schema, session.catalog, targetPage, pageSize, timeoutSecs);
+      if (result.execution_error) {
+        throw new Error(formatError(result.error));
+      }
+      sec.page = targetPage;
+      sec.pageSize = pageSize;
+      sec.hasMorePages = hasMorePages;
+      sec.baselineRows = cloneRows(result.rows as CellValue[][]);
+      sec.workingRows = cloneRows(result.rows as CellValue[][]);
+      sec.dirtyRows = {};
+      sec.deletedRows = [];
+      sec.cellStyles = {};
+      delete sectionHistory.value[sec.id];
+      reapplySectionSort(sec);
+    } finally {
+      sec.isLoadingPage = false;
+    }
+  }
+
+  async function setSessionPageSize(sessionId: string, newPageSize: number): Promise<void> {
+    const session = sessions.value[sessionId];
+    if (!session || session.isExporting) return;
+    const normalized = normalizeTestSheetPageSize(newPageSize);
+    session.pageSize = normalized;
+    await exportFromQueryTab(session.sourceTabId, undefined, normalized);
   }
 
   async function diffSession(sessionId: string): Promise<TestSheetSession | null> {
@@ -1491,51 +1632,124 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         };
       });
 
-    if (hints.length === 0) {
-      throw new Error("No tables available in Test Sheet to match against Excel.");
-    }
-
     const result = await api.excelComRead({ tables: hints });
 
+    // Replace existing matched sections completely using Excel as the source of truth (no merge).
     for (const tableRes of result.tables) {
       const sec = session.sections.find((s) => s.id === tableRes.sectionId);
       if (!sec) continue;
 
       pushUndoSnapshot(sec);
 
-      const matchedColIndexes = tableRes.matchedColumns.map((name) => sec.columns.indexOf(name)).filter((idx) => idx >= 0);
-
+      sec.workingRows = cloneRows(tableRes.rows);
       sec.dirtyRows = {};
       sec.deletedRows = [];
       sec.newRows = [];
+      sec.cellStyles = {};
+      sec.newRowStyles = {};
+      sec.sortedRowOrder = undefined;
+      sec.sortColumn = null;
+      sec.sortColumnIndex = null;
+      sec.sortDirection = null;
+    }
 
-      const commonCount = Math.min(tableRes.rows.length, sec.workingRows.length);
-      for (let r = 0; r < commonCount; r += 1) {
-        const excelRow = tableRes.rows[r] ?? [];
-        const baseRow = sec.workingRows[r] ?? [];
-        const rowEdits: Record<number, CellValue> = {};
-        for (const colIdx of matchedColIndexes) {
-          const incoming = excelRow[colIdx] ?? null;
-          const orig = baseRow[colIdx] ?? null;
-          if (!cellsEqual(orig, incoming)) {
-            rowEdits[colIdx] = incoming;
+    // Dynamically create sections for any extra tables found in Excel that are not yet in Test Sheet.
+    const connectionStore = useConnectionStore();
+    const conn = connectionStore.getConfig(session.connectionId);
+    for (const extra of result.extraTables ?? []) {
+      let tableMeta: DataGridTableMeta | undefined;
+      let columnComments: Array<string | undefined> | undefined;
+      let columnTypeLabels: Array<string | undefined> | undefined;
+
+      if (conn && session.databaseType && !extra.tableName.startsWith("excel_table_")) {
+        const rawTable = extra.tableName.includes(".") ? extra.tableName.split(".").pop()! : extra.tableName;
+        const rawSchema = extra.tableName.includes(".") ? extra.tableName.split(".")[0] : session.schema || "";
+        try {
+          const loaded = await loadTableColumns({
+            connectionId: session.connectionId,
+            database: session.database,
+            schema: rawSchema,
+            tableName: rawTable,
+            databaseType: session.databaseType,
+            driverProfile: conn.driver_profile || conn.db_type,
+            catalog: session.catalog,
+          });
+          if (loaded.columns.length > 0) {
+            tableMeta = {
+              catalog: session.catalog,
+              database: session.database,
+              schema: loaded.schema || rawSchema,
+              tableName: rawTable,
+              primaryKeys: loaded.columns.filter((c) => c.is_primary_key).map((c) => c.name),
+              columns: loaded.columns,
+            };
+            columnComments = extra.columns.map((colName) => {
+              const found = loaded.columns.find((c) => c.name.toLowerCase() === colName.toLowerCase());
+              return found?.comment?.trim() || undefined;
+            });
+            columnTypeLabels = extra.columns.map((colName, idx) => {
+              const found = loaded.columns.find((c) => c.name.toLowerCase() === colName.toLowerCase());
+              return found
+                ? formatMetadataColumnTypeLabel({
+                    dataType: found.data_type,
+                    characterMaximumLength: found.character_maximum_length,
+                    numericPrecision: found.numeric_precision,
+                    numericScale: found.numeric_scale,
+                  }) ||
+                    extra.columnTypes[idx] ||
+                    undefined
+                : extra.columnTypes[idx] || undefined;
+            });
           }
+        } catch {
+          // Table may not exist in DB; keep section editable-free or display-only.
         }
-        if (Object.keys(rowEdits).length > 0) {
-          sec.dirtyRows[r] = rowEdits;
-        }
       }
 
-      for (let r = commonCount; r < tableRes.rows.length; r += 1) {
-        const excelRow = tableRes.rows[r] ?? [];
-        sec.newRows.push(sec.columns.map((_, colIdx) => excelRow[colIdx] ?? null));
-      }
-
-      for (let r = tableRes.rows.length; r < sec.workingRows.length; r += 1) {
-        sec.deletedRows.push(r);
-      }
-
-      reapplySectionSort(sec);
+      const nextIndex = session.sections.length;
+      const newSec: TestSheetSection = {
+        id: uuid(),
+        statementIndex: nextIndex,
+        sql: `SELECT * FROM ${extra.tableName}`,
+        executedSql: `SELECT * FROM ${extra.tableName}`,
+        title: extra.title ? `${extra.tableName} (${extra.title})` : extra.tableName,
+        columns: [...extra.columns],
+        columnTypes: extra.columns.map((_, idx) => extra.columnTypes[idx] || "text"),
+        columnComments,
+        columnTypeLabels: columnTypeLabels ?? (extra.columnTypes.length ? extra.columnTypes.map((t) => t || undefined) : undefined),
+        hiddenColumnIndexes: [],
+        userHiddenColumnIndexes: [],
+        baselineRows: [],
+        workingRows: cloneRows(extra.rows),
+        dirtyRows: {},
+        deletedRows: [],
+        newRows: [],
+        cellStyles: {},
+        newRowStyles: {},
+        columnWidths: {},
+        editability: tableMeta
+          ? {
+              editable: true,
+              tableMeta,
+              sourceColumns: [...extra.columns],
+              allowInsert: true,
+              allowDelete: true,
+            }
+          : {
+              editable: false,
+              reason: "metadata-unavailable",
+              allowInsert: false,
+              allowDelete: false,
+            },
+        customKeyColumns: [],
+        executionTimeMs: 0,
+        collapsed: false,
+        heightPx: Math.min(340, Math.max(180, 68 + extra.rows.length * 30)),
+        page: 1,
+        pageSize: normalizeTestSheetPageSize(session.pageSize),
+        hasMorePages: false,
+      };
+      session.sections.push(newSec);
     }
 
     return result;
@@ -1580,6 +1794,8 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     toggleStyleFlagOnRange,
     clearFormattingInRange,
     exportFromQueryTab,
+    loadSectionPage,
+    setSessionPageSize,
     diffSession,
     refreshBaseline,
     commitImport,
