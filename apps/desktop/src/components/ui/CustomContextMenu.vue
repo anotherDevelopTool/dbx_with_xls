@@ -76,7 +76,7 @@ function close() {
   emit("close");
 }
 
-defineExpose({ close, menuRef, subRef });
+defineExpose({ close, onContextMenu, menuRef, subRef });
 
 function onPointerDownOutside(e: PointerEvent) {
   // Only respond to primary (left) button presses. This avoids a macOS

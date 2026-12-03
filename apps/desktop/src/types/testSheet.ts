@@ -130,6 +130,10 @@ export interface TestSheetSection {
   pageSize?: number;
   /** Whether a subsequent page exists in the DB for this section. */
   hasMorePages?: boolean;
+  /** Total row count returned by countSql (when available). */
+  totalRows?: number;
+  /** Total page count computed from totalRows and pageSize. */
+  totalPages?: number;
   /** True while loading another page for this section. */
   isLoadingPage?: boolean;
 }

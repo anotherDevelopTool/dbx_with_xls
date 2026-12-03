@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronLeft, ChevronRight, Code2, Columns3, Eraser, KeyRound, Loader2, Lock, Plus, RotateCcw, Search, Trash2, Undo2 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import CustomContextMenu, { type ContextMenuItem } from "@/components/ui/CustomContextMenu.vue";
 import LightDropdownMenu from "@/components/ui/LightDropdownMenu.vue";
@@ -17,6 +18,8 @@ import { displayCellValue, type CellValue } from "@/lib/dataGrid/cellValue";
 import { createDataGridSortMenuItems, dataGridColumnIsSorted, dataGridSelectedSortMenuValue, type DataGridColumnSortState } from "@/lib/dataGrid/dataGridContextMenu";
 import { reserveDataGridHeaderLine } from "@/lib/dataGrid/dataGridHeaderLayout";
 import type { DataGridSortDirection } from "@/lib/dataGrid/dataGridSort";
+import { formatCurrentLocalDateTime, isDateLikeColumnType, parseDateTimeString, type DateTimeDelta } from "@/lib/testSheet/testSheetDate";
+import { formatCodeCellDisplay, parseCodeCommentMap } from "@/lib/testSheet/testSheetCodeComment";
 import { resolveSectionColumnsMetadata } from "@/lib/testSheet/testSheetHeader";
 import { sectionChangeCounts } from "@/lib/testSheet/testSheetImport";
 import {
@@ -63,9 +66,49 @@ const isDraggingFill = ref(false);
 const fillSourceRange = ref<TestSheetVisualRange | null>(null);
 const fillPreviewRange = ref<TestSheetVisualRange | null>(null);
 
-const contextMenuOpen = ref(false);
-const contextMenuPos = ref({ x: 0, y: 0 });
+const contextMenuRef = ref<InstanceType<typeof CustomContextMenu> | null>(null);
 const contextTarget = ref<{ kind: "cell" | "column"; visRow: number; visCol: number; colIndex: number; colName?: string; colType?: string } | null>(null);
+
+const dateDialogOpen = ref(false);
+const dateDialogMode = ref<"offset" | "exact">("offset");
+const dateDialogRange = ref<TestSheetVisualRange | null>(null);
+const dateOffset = ref({ years: 0, months: 0, days: 0, hours: 0, minutes: 0, seconds: 0 });
+const dateExactValue = ref("");
+
+function openCustomDateDialog(range: TestSheetVisualRange, sampleColIndex: number) {
+  const norm = normalizeVisualRange(range);
+  const sampleVal = readSectionVisualCell(props.section, norm.minRow, sampleColIndex);
+  dateDialogRange.value = range;
+  dateDialogMode.value = "offset";
+  dateOffset.value = { years: 0, months: 0, days: 0, hours: 0, minutes: 0, seconds: 0 };
+  dateExactValue.value = sampleVal !== null && sampleVal !== undefined ? displayCellValue(sampleVal) : formatCurrentLocalDateTime(true);
+  dateDialogOpen.value = true;
+}
+
+function applyDatePresetOffset(delta: DateTimeDelta) {
+  dateOffset.value = {
+    years: delta.years ?? 0,
+    months: delta.months ?? 0,
+    days: delta.days ?? 0,
+    hours: delta.hours ?? 0,
+    minutes: delta.minutes ?? 0,
+    seconds: delta.seconds ?? 0,
+  };
+}
+
+function confirmCustomDateDialog() {
+  if (!dateDialogRange.value) return;
+  if (dateDialogMode.value === "offset") {
+    testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, dateDialogRange.value, visibleColIndexes.value, {
+      delta: { ...dateOffset.value },
+    });
+  } else if (dateExactValue.value.trim()) {
+    testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, dateDialogRange.value, visibleColIndexes.value, {
+      exactValue: dateExactValue.value.trim(),
+    });
+  }
+  dateDialogOpen.value = false;
+}
 
 const counts = computed(() => sectionChangeCounts(props.section));
 const deletedSet = computed(() => new Set(props.section.deletedRows));
@@ -130,6 +173,16 @@ const filteredSelectableColumns = computed(() => {
 });
 
 const visibleColumns = computed(() => selectableColumns.value.filter((col) => col.isVisible));
+const columnCodeMaps = computed(() => {
+  const map = new Map<number, Map<string, string>>();
+  for (const meta of resolvedColumnMeta.value) {
+    const parsed = parseCodeCommentMap(meta.comment);
+    if (parsed.size > 0) {
+      map.set(meta.index, parsed);
+    }
+  }
+  return map;
+});
 const reserveTypeLine = computed(() => reserveDataGridHeaderLine(showColumnTypesInHeader.value, selectableColumns.value, (col) => col.headerType));
 const reserveCommentLine = computed(() => reserveDataGridHeaderLine(showColumnCommentsInHeader.value, selectableColumns.value, (col) => col.headerComment));
 const displayedWorkingRowOrder = computed(() => getSectionWorkingRowOrder(props.section));
@@ -280,10 +333,9 @@ function getCellInlineCss(visRow: number, colIndex: number) {
   return css;
 }
 
-function formatCellDisplay(value: CellValue): string {
-  if (value === null || value === undefined) return "NULL";
-  if (typeof value === "object") return JSON.stringify(value);
-  return displayCellValue(value);
+function formatCellDisplay(value: CellValue, colIndex?: number): string {
+  const codeMap = colIndex !== undefined ? columnCodeMaps.value.get(colIndex) : undefined;
+  return formatCodeCellDisplay(value, codeMap);
 }
 
 function toEditorString(value: CellValue): string {
@@ -680,8 +732,7 @@ function openCellContextMenu(event: MouseEvent, visRow: number, visCol: number) 
     setRange(visRow, visCol, visRow, visCol);
   }
   contextTarget.value = { kind: "cell", visRow, visCol, colIndex: col.index };
-  contextMenuPos.value = { x: event.clientX, y: event.clientY };
-  contextMenuOpen.value = true;
+  contextMenuRef.value?.onContextMenu(event, contextMenuItems.value);
 }
 
 function openColumnContextMenu(event: MouseEvent, colIndex: number, visCol: number) {
@@ -691,8 +742,7 @@ function openColumnContextMenu(event: MouseEvent, colIndex: number, visCol: numb
     setRange(0, visCol, totalVisualRows.value - 1, visCol);
   }
   contextTarget.value = { kind: "column", visRow: 0, visCol, colIndex, colName: col?.name, colType: col?.tooltipType || col?.headerType };
-  contextMenuPos.value = { x: event.clientX, y: event.clientY };
-  contextMenuOpen.value = true;
+  contextMenuRef.value?.onContextMenu(event, contextMenuItems.value);
 }
 
 const contextMenuItems = computed<ContextMenuItem[]>(() => {
@@ -762,25 +812,95 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       : []),
   ];
 
-  if (target.kind === "column") {
-    return [...columnSortItems, ...columnVisibilityItems];
-  }
-  if (!sel) return columnVisibilityItems;
-
   const editable = props.section.editability.editable;
-  const norm = normalizeVisualRange(sel);
-  const isTrailingBlank = target.visRow >= totalDataRows.value;
-  const multiRows = Math.min(norm.maxRow, totalDataRows.value - 1) > norm.minRow;
+  const norm = sel ? normalizeVisualRange(sel) : null;
+  const isTrailingBlank = target.kind === "cell" && target.visRow >= totalDataRows.value;
+  const multiRows = norm ? Math.min(norm.maxRow, totalDataRows.value - 1) > norm.minRow : false;
   const resolvedTargetRow = resolveSectionVisualRow(props.section, target.visRow);
   const isExisting = resolvedTargetRow.kind === "existing";
   const canonicalRowIndex = resolvedTargetRow.index;
-  const isDeleted = isExisting && deletedSet.value.has(canonicalRowIndex);
+  const isDeleted = target.kind === "cell" && isExisting && deletedSet.value.has(canonicalRowIndex);
+
+  const isSingleColSelection = target.kind === "column" || (norm !== null && norm.minCol === norm.maxCol);
+  const selectedColIndex = target.kind === "column" ? target.colIndex : norm !== null && norm.minCol === norm.maxCol ? visibleColIndexes.value[norm.minCol] : undefined;
+  const isDateColumn = selectedColIndex !== undefined && isDateLikeColumnType(props.section.columnTypes?.[selectedColIndex], props.section.columnTypeLabels?.[selectedColIndex]);
+  let hasParseableDateCell = false;
+  if (isSingleColSelection && selectedColIndex !== undefined && !isTrailingBlank && norm) {
+    const maxCheckRow = Math.min(norm.maxRow, totalDataRows.value - 1);
+    for (let r = norm.minRow; r <= maxCheckRow; r += 1) {
+      const cellVal = readSectionVisualCell(props.section, r, selectedColIndex);
+      if (parseDateTimeString(cellVal)) {
+        hasParseableDateCell = true;
+        break;
+      }
+    }
+  }
+  const showDateAdjustMenu = editable && !isDeleted && isSingleColSelection && selectedColIndex !== undefined && (isDateColumn || hasParseableDateCell);
+
+  const effectiveRange = sel ?? { anchor: { visRow: 0, visCol: target.visCol }, focus: { visRow: Math.max(0, totalDataRows.value - 1), visCol: target.visCol } };
+  const dateAdjustItems: ContextMenuItem[] = showDateAdjustMenu
+    ? [
+        {
+          label: t("testSheet.contextAdjustDate"),
+          children: [
+            {
+              label: t("testSheet.contextDatePlus1Hour"),
+              action: () => {
+                testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { hours: 1 } });
+              },
+            },
+            {
+              label: t("testSheet.contextDatePlus1Day"),
+              action: () => {
+                testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { days: 1 } });
+              },
+            },
+            {
+              label: t("testSheet.contextDatePlus1Month"),
+              action: () => {
+                testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { months: 1 } });
+              },
+            },
+            {
+              label: t("testSheet.contextDateMinus1Hour"),
+              action: () => {
+                testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { hours: -1 } });
+              },
+            },
+            {
+              label: t("testSheet.contextDateMinus1Day"),
+              action: () => {
+                testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { days: -1 } });
+              },
+            },
+            {
+              label: t("testSheet.contextDateMinus1Month"),
+              action: () => {
+                testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { months: -1 } });
+              },
+            },
+            {
+              label: t("testSheet.contextDateCustom"),
+              action: () => {
+                openCustomDateDialog(effectiveRange, selectedColIndex!);
+              },
+            },
+          ],
+        },
+      ]
+    : [];
+
+  if (target.kind === "column") {
+    return [...dateAdjustItems, ...columnSortItems, ...columnVisibilityItems];
+  }
+  if (!sel || !norm) return columnVisibilityItems;
 
   return [
     {
       label: t("testSheet.contextCopyCell"),
       action: copySelectionToClipboard,
     },
+    ...dateAdjustItems,
     ...(editable && !isDeleted
       ? [
           {
@@ -916,7 +1036,11 @@ function startResizeHeight(startEvent: PointerEvent) {
         <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums">
           {{ t("testSheet.rowCount", { count: section.workingRows.length }) }}
         </span>
-        <div v-if="(section.page ?? 1) > 1 || section.hasMorePages || section.isLoadingPage" class="flex items-center gap-0.5 rounded border bg-background px-1 py-0.5 text-[10px]">
+        <div
+          v-if="(section.totalPages ?? 1) > 1 || (section.page ?? 1) > 1 || section.hasMorePages || section.isLoadingPage"
+          class="flex items-center gap-0.5 rounded border bg-background px-1 py-0.5 text-[10px]"
+          :title="section.totalRows !== undefined ? `${section.page ?? 1} / ${section.totalPages ?? '?'} (${section.totalRows})` : undefined"
+        >
           <button
             type="button"
             class="inline-flex h-4 w-4 items-center justify-center rounded hover:bg-muted disabled:opacity-40"
@@ -928,7 +1052,7 @@ function startResizeHeight(startEvent: PointerEvent) {
           </button>
           <span class="px-1 font-medium tabular-nums">
             <Loader2 v-if="section.isLoadingPage" class="inline h-2.5 w-2.5 animate-spin" />
-            <template v-else>P{{ section.page ?? 1 }}</template>
+            <template v-else>{{ section.page ?? 1 }} / {{ section.totalPages ?? "?" }}</template>
           </span>
           <button
             type="button"
@@ -1155,7 +1279,7 @@ function startResizeHeight(startEvent: PointerEvent) {
                     existingCellValue(rowIndex, col.index) === null ? 'text-muted-foreground/60 italic' : 'text-foreground',
                   ]"
                   :style="[getColumnWidthStyle(col.index), getCellInlineCss(visRow, col.index)]"
-                  :title="isCellDirty(rowIndex, col.index) ? `${t('testSheet.baselineValue')}: ${formatCellDisplay(section.baselineRows[rowIndex]?.[col.index] ?? null)}` : formatCellDisplay(existingCellValue(rowIndex, col.index))"
+                  :title="isCellDirty(rowIndex, col.index) ? `${t('testSheet.baselineValue')}: ${formatCellDisplay(section.baselineRows[rowIndex]?.[col.index] ?? null, col.index)}` : formatCellDisplay(existingCellValue(rowIndex, col.index), col.index)"
                   @pointerdown="handleCellPointerDown($event, visRow, visCol)"
                   @pointerenter="handleCellPointerEnter(visRow, visCol)"
                   @dblclick="startInlineEdit(visRow, visCol)"
@@ -1163,7 +1287,7 @@ function startResizeHeight(startEvent: PointerEvent) {
                 >
                   <span v-if="isCellDirty(rowIndex, col.index)" class="pointer-events-none absolute top-0 right-0 h-0 w-0 border-t-[6px] border-l-[6px] border-t-amber-500 border-l-transparent" />
                   <input v-if="isCellEditing(visRow, col.index)" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
-                  <span v-else>{{ formatCellDisplay(existingCellValue(rowIndex, col.index)) }}</span>
+                  <span v-else>{{ formatCellDisplay(existingCellValue(rowIndex, col.index), col.index) }}</span>
                   <div v-if="isFillHandleCell(visRow, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
                 </td>
               </tr>
@@ -1199,7 +1323,7 @@ function startResizeHeight(startEvent: PointerEvent) {
                   @contextmenu="openCellContextMenu($event, section.workingRows.length + newIdx, visCol)"
                 >
                   <input v-if="isCellEditing(section.workingRows.length + newIdx, col.index)" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
-                  <span v-else>{{ formatCellDisplay(newRow[col.index] ?? null) }}</span>
+                  <span v-else>{{ formatCellDisplay(newRow[col.index] ?? null, col.index) }}</span>
                   <div v-if="isFillHandleCell(section.workingRows.length + newIdx, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
                 </td>
               </tr>
@@ -1238,6 +1362,75 @@ function startResizeHeight(startEvent: PointerEvent) {
       </div>
     </div>
 
-    <CustomContextMenu v-model:open="contextMenuOpen" :x="contextMenuPos.x" :y="contextMenuPos.y" :items="contextMenuItems" />
+    <CustomContextMenu ref="contextMenuRef" :items="contextMenuItems" />
+
+    <Dialog v-model:open="dateDialogOpen">
+      <DialogContent class="sm:max-w-[420px]">
+        <DialogHeader>
+          <DialogTitle>{{ t("testSheet.customDateDialogTitle") }}</DialogTitle>
+        </DialogHeader>
+
+        <div class="space-y-3 py-1 text-xs">
+          <div class="flex rounded-md border bg-muted/40 p-0.5">
+            <button type="button" class="flex-1 rounded px-2.5 py-1 font-medium transition-colors" :class="dateDialogMode === 'offset' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="dateDialogMode = 'offset'">
+              {{ t("testSheet.customDateModeOffset") }}
+            </button>
+            <button type="button" class="flex-1 rounded px-2.5 py-1 font-medium transition-colors" :class="dateDialogMode === 'exact' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="dateDialogMode = 'exact'">
+              {{ t("testSheet.customDateModeExact") }}
+            </button>
+          </div>
+
+          <div v-if="dateDialogMode === 'offset'" class="space-y-2.5">
+            <div class="flex flex-wrap gap-1.5">
+              <button type="button" class="rounded border px-2 py-0.5 hover:bg-muted" @click="applyDatePresetOffset({ days: 7 })">+7d</button>
+              <button type="button" class="rounded border px-2 py-0.5 hover:bg-muted" @click="applyDatePresetOffset({ days: -7 })">-7d</button>
+              <button type="button" class="rounded border px-2 py-0.5 hover:bg-muted" @click="applyDatePresetOffset({ years: 1 })">+1y</button>
+              <button type="button" class="rounded border px-2 py-0.5 hover:bg-muted" @click="applyDatePresetOffset({ hours: 1 })">+1h</button>
+              <button type="button" class="rounded border px-2 py-0.5 hover:bg-muted" @click="applyDatePresetOffset({ minutes: 30 })">+30m</button>
+            </div>
+            <div class="grid grid-cols-3 gap-2">
+              <label class="space-y-1">
+                <span class="text-[11px] text-muted-foreground">{{ t("testSheet.dateUnitYears") }}</span>
+                <input v-model.number="dateOffset.years" type="number" class="h-7 w-full rounded border bg-background px-2 font-mono text-xs" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-[11px] text-muted-foreground">{{ t("testSheet.dateUnitMonths") }}</span>
+                <input v-model.number="dateOffset.months" type="number" class="h-7 w-full rounded border bg-background px-2 font-mono text-xs" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-[11px] text-muted-foreground">{{ t("testSheet.dateUnitDays") }}</span>
+                <input v-model.number="dateOffset.days" type="number" class="h-7 w-full rounded border bg-background px-2 font-mono text-xs" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-[11px] text-muted-foreground">{{ t("testSheet.dateUnitHours") }}</span>
+                <input v-model.number="dateOffset.hours" type="number" class="h-7 w-full rounded border bg-background px-2 font-mono text-xs" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-[11px] text-muted-foreground">{{ t("testSheet.dateUnitMinutes") }}</span>
+                <input v-model.number="dateOffset.minutes" type="number" class="h-7 w-full rounded border bg-background px-2 font-mono text-xs" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-[11px] text-muted-foreground">{{ t("testSheet.dateUnitSeconds") }}</span>
+                <input v-model.number="dateOffset.seconds" type="number" class="h-7 w-full rounded border bg-background px-2 font-mono text-xs" />
+              </label>
+            </div>
+          </div>
+
+          <div v-else class="space-y-2">
+            <div class="flex items-center gap-2">
+              <input v-model="dateExactValue" type="text" placeholder="YYYY-MM-DD HH:mm:ss" class="h-8 flex-1 rounded border bg-background px-2.5 font-mono text-xs" />
+              <Button type="button" size="sm" variant="outline" class="h-8 px-2.5 text-xs" @click="dateExactValue = formatCurrentLocalDateTime(true)">
+                {{ t("testSheet.dateNow") }}
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        <DialogFooter>
+          <Button type="button" variant="outline" size="sm" @click="dateDialogOpen = false">{{ t("common.cancel") }}</Button>
+          <Button type="button" size="sm" @click="confirmCustomDateDialog">{{ t("common.apply") }}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   </section>
 </template>

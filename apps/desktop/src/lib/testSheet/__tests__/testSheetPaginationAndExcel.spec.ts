@@ -49,6 +49,7 @@ describe("Test Sheet Pagination, Excel No-Merge Import, and Dynamic Sections", (
     apiMocks.prepareQueryPaginationExecutionPlan.mockImplementation(async (opts: { pagination: { limit: number; offset: number } }) => ({
       sqlToExecute: `SELECT id, name FROM users LIMIT ${opts.pagination.limit} OFFSET ${opts.pagination.offset}`,
       pageProbeSql: `SELECT id, name FROM users LIMIT ${opts.pagination.limit + 1} OFFSET ${opts.pagination.offset}`,
+      countSql: `SELECT COUNT(*) FROM users`,
       useAgentResultSession: false,
     }));
     apiMocks.getColumns.mockImplementation(async (_connId: string, _db: string, _schema: string, tableName: string) => {
@@ -96,17 +97,28 @@ describe("Test Sheet Pagination, Excel No-Merge Import, and Dynamic Sections", (
       } as never,
     ];
 
-    // Return 101 rows on page 1 to trigger hasMorePages = true while capping workingRows at 100.
+    // Return 101 rows on page 1 to trigger hasMorePages = true while capping workingRows at 100,
+    // followed by countSql returning 250 total rows -> 3 total pages.
     const page1ProbeRows = Array.from({ length: 101 }, (_, i) => [i + 1, `User ${i + 1}`]);
-    apiMocks.executeMulti.mockResolvedValueOnce([
-      {
-        columns: ["id", "name"],
-        column_types: ["int4", "varchar"],
-        rows: page1ProbeRows,
-        affected_rows: 101,
-        execution_time_ms: 5,
-      },
-    ]);
+    apiMocks.executeMulti
+      .mockResolvedValueOnce([
+        {
+          columns: ["id", "name"],
+          column_types: ["int4", "varchar"],
+          rows: page1ProbeRows,
+          affected_rows: 101,
+          execution_time_ms: 5,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          columns: ["count"],
+          column_types: ["int8"],
+          rows: [[250]],
+          affected_rows: 1,
+          execution_time_ms: 2,
+        },
+      ]);
 
     const store = useTestSheetStore();
     const session = await store.exportFromQueryTab("tab-1");
@@ -117,6 +129,8 @@ describe("Test Sheet Pagination, Excel No-Merge Import, and Dynamic Sections", (
     const sec = session!.sections[0]!;
     expect(sec.page).toBe(1);
     expect(sec.hasMorePages).toBe(true);
+    expect(sec.totalRows).toBe(250);
+    expect(sec.totalPages).toBe(3);
     expect(sec.workingRows).toHaveLength(100);
 
     // Appending rows can exceed pageSize without restriction.
@@ -195,5 +209,90 @@ describe("Test Sheet Pagination, Excel No-Merge Import, and Dynamic Sections", (
     expect(session!.sections[1]!.title).toBe("products (Catalog)");
     expect(session!.sections[1]!.workingRows).toEqual([["SKU-1", "Mouse"]]);
     expect(session!.sections[1]!.editability.editable).toBe(true);
+  });
+
+  it("computes totalRows, totalPages, and hasMorePages when backend omits pageProbeSql and returns an exact full page", async () => {
+    const connectionStore = useConnectionStore();
+    connectionStore.connections = [
+      {
+        id: "conn-mysql",
+        name: "Local MySQL",
+        db_type: "mysql",
+        driver_profile: "mysql",
+        database: "appdb",
+        host: "localhost",
+        port: 3306,
+        username: "root",
+      } as never,
+    ];
+
+    const queryStore = useQueryStore();
+    queryStore.tabs = [
+      {
+        id: "tab-mysql",
+        mode: "query",
+        title: "MySQL Query",
+        connectionId: "conn-mysql",
+        database: "appdb",
+        sql: "SELECT id, name FROM users",
+        isExecuting: false,
+      } as never,
+    ];
+
+    // Real Rust build_query_pagination_execution_plan omits pageProbeSql and sets sqlToExecute with LIMIT 100.
+    apiMocks.prepareQueryPaginationExecutionPlan.mockImplementation(async (opts: { pagination: { limit: number; offset: number } }) => ({
+      sqlToExecute: `SELECT id, name FROM users LIMIT ${opts.pagination.limit} OFFSET ${opts.pagination.offset}`,
+      pageSql: `SELECT id, name FROM users LIMIT ${opts.pagination.limit} OFFSET ${opts.pagination.offset}`,
+      pageLimit: opts.pagination.limit,
+      pageOffset: opts.pagination.offset,
+      countSql: `SELECT COUNT(*) FROM users`,
+      useAgentResultSession: false,
+    }));
+
+    apiMocks.executeMulti.mockImplementation(async (_connId: string, _db: string, sql: string) => {
+      if (sql.includes("COUNT(*)")) {
+        return [{ columns: ["COUNT(*)"], rows: [[250]], affected_rows: 0, execution_time_ms: 1 }];
+      }
+      if (sql.includes("OFFSET 100")) {
+        return [
+          {
+            columns: ["id", "name"],
+            column_types: ["int", "varchar"],
+            rows: Array.from({ length: 100 }, (_, i) => [i + 101, `u${i + 101}`]),
+            affected_rows: 0,
+            execution_time_ms: 2,
+          },
+        ];
+      }
+      return [
+        {
+          columns: ["id", "name"],
+          column_types: ["int", "varchar"],
+          rows: Array.from({ length: 100 }, (_, i) => [i + 1, `u${i + 1}`]),
+          affected_rows: 0,
+          execution_time_ms: 2,
+        },
+      ];
+    });
+
+    const store = useTestSheetStore();
+    const session = await store.exportFromQueryTab("tab-mysql");
+    expect(session).not.toBeNull();
+    const sec = session!.sections[0]!;
+    expect(sec.workingRows).toHaveLength(100);
+    expect(sec.page).toBe(1);
+    expect(sec.totalRows).toBe(250);
+    expect(sec.totalPages).toBe(3);
+    expect(sec.hasMorePages).toBe(true);
+
+    // Navigating to page 2 reuses knownTotalRows without re-running COUNT(*)
+    const countCallsBefore = apiMocks.executeMulti.mock.calls.filter((c) => String(c[2]).includes("COUNT(*)")).length;
+    await store.loadSectionPage(session!.id, sec.id, 2);
+    const countCallsAfter = apiMocks.executeMulti.mock.calls.filter((c) => String(c[2]).includes("COUNT(*)")).length;
+    expect(countCallsAfter).toBe(countCallsBefore);
+    expect(sec.page).toBe(2);
+    expect(sec.totalPages).toBe(3);
+    expect(sec.hasMorePages).toBe(true);
+    expect(sec.workingRows[0]).toEqual([101, "u101"]);
   });
 });

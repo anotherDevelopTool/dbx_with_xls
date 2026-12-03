@@ -31,6 +31,7 @@ import { effectiveQueryResultMaxRows } from "@/lib/dataGrid/queryResultRowLimit"
 import { connectionQueryExecutionSchema, connectionUsesDatabaseObjectTreeMode, effectiveDatabaseTypeForConnection, metadataSchemaForConnection } from "@/lib/database/jdbcDialect";
 import { uuid } from "@/lib/common/utils";
 import { cellsEqual, computeTestSheetSectionDiff } from "@/lib/testSheet/testSheetDiff";
+import { applyDateDeltaToCell, type DateTimeDelta } from "@/lib/testSheet/testSheetDate";
 import { executeTestSheetFullSyncPlan, executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount } from "@/lib/testSheet/testSheetImport";
 import { getSectionPrimaryKeyColumnIndexes, getSectionVisibleColumnIndexes, mergeTestSheetCellStyle, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle, resolveSectionVisualRow } from "@/lib/testSheet/testSheetSelection";
 import { deriveTestSheetStatementTitle, extractTestSheetStatements } from "@/lib/testSheet/testSheetSql";
@@ -996,6 +997,33 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     return filled;
   }
 
+  function adjustDatesInRange(sessionId: string, sectionId: string, range: TestSheetVisualRange, visibleColIndexes: readonly number[], options: { delta?: DateTimeDelta; exactValue?: string }): number {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section || !section.editability.editable) return 0;
+    const norm = normalizeVisualRange(range);
+    const maxDataRow = Math.min(norm.maxRow, section.workingRows.length + section.newRows.length - 1);
+    if (maxDataRow < norm.minRow) return 0;
+
+    pushUndoSnapshot(section);
+    let updated = 0;
+    for (let r = norm.minRow; r <= maxDataRow; r += 1) {
+      for (let c = norm.minCol; c <= norm.maxCol; c += 1) {
+        const colIndex = visibleColIndexes[c];
+        if (colIndex === undefined) continue;
+        if (options.exactValue !== undefined) {
+          if (setVisualCellValue(section, r, colIndex, options.exactValue)) updated += 1;
+        } else if (options.delta) {
+          const currentVal = readSectionVisualCell(section, r, colIndex);
+          const shifted = applyDateDeltaToCell(currentVal, options.delta);
+          if (shifted !== undefined && setVisualCellValue(section, r, colIndex, shifted)) {
+            updated += 1;
+          }
+        }
+      }
+    }
+    return updated;
+  }
+
   function fillRangeFromSource(sessionId: string, sectionId: string, sourceRange: TestSheetVisualRange, targetRange: TestSheetVisualRange, visibleColIndexes: readonly number[]): number {
     const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
     if (!section || !section.editability.editable) return 0;
@@ -1113,9 +1141,11 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     page: number,
     pageSize: number,
     timeoutSecs: number,
-  ): Promise<{ result: QueryResult; hasMorePages: boolean }> {
+    knownTotalRows?: number,
+  ): Promise<{ result: QueryResult; hasMorePages: boolean; totalRows?: number; totalPages?: number }> {
     let sqlToRun = sql;
     let stripRowNumCol: string | undefined;
+    let countSql: string | undefined;
 
     try {
       const plan = await api.prepareQueryPaginationExecutionPlan({
@@ -1128,13 +1158,16 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       if (!plan.paginationError && (plan.pageProbeSql || plan.sqlToExecute)) {
         sqlToRun = plan.pageProbeSql || plan.sqlToExecute;
         stripRowNumCol = plan.paginationRowNumberColumn;
+        countSql = plan.countSql;
       }
     } catch {
       // Fallback to direct statement execution capped at pageSize + 1.
     }
 
     const raw = await executeSingleStatement(connectionId, database, sqlToRun, schema, catalog, timeoutSecs, pageSize + 1);
-    const hasMorePages = raw.rows.length > pageSize || Boolean(raw.has_more) || Boolean(raw.truncated);
+    const definitelyHasMore = raw.rows.length > pageSize || Boolean(raw.has_more) || Boolean(raw.truncated);
+    // When sqlToRun is server-paginated (LIMIT pageSize) without pageProbeSql, a full page may have more rows.
+    const mayHaveMore = !definitelyHasMore && raw.rows.length === pageSize;
     let columns = [...raw.columns];
     let columnTypes = [...(raw.column_types ?? [])];
     let hiddenColumnIndexes = [...(raw.hidden_column_indexes ?? [])];
@@ -1150,6 +1183,37 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       }
     }
 
+    let totalRows: number | undefined = knownTotalRows;
+    let totalPages: number | undefined;
+    let hasMorePages = definitelyHasMore;
+
+    if (!definitelyHasMore && !mayHaveMore) {
+      if (rows.length > 0 || page === 1 || totalRows === undefined) {
+        totalRows = (page - 1) * pageSize + rows.length;
+      }
+      totalPages = totalRows !== undefined ? Math.max(1, Math.ceil(totalRows / pageSize)) : Math.max(1, page);
+      hasMorePages = false;
+    } else {
+      if (totalRows === undefined && countSql) {
+        try {
+          const countRes = await executeSingleStatement(connectionId, database, countSql, schema, catalog, timeoutSecs, 1);
+          const rawCount = countRes.rows[0]?.[0];
+          const parsedCount = rawCount !== null && rawCount !== undefined ? Number(rawCount) : Number.NaN;
+          if (Number.isFinite(parsedCount) && parsedCount >= 0) {
+            totalRows = Math.floor(parsedCount);
+          }
+        } catch {
+          // Total count is optional; keep pagination functional even if countSql fails.
+        }
+      }
+      if (totalRows !== undefined) {
+        totalPages = Math.max(page, Math.ceil(totalRows / pageSize));
+        hasMorePages = page < totalPages;
+      } else {
+        hasMorePages = definitelyHasMore || mayHaveMore;
+      }
+    }
+
     return {
       result: {
         ...raw,
@@ -1159,6 +1223,8 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         rows,
       },
       hasMorePages,
+      totalRows,
+      totalPages,
     };
   }
 
@@ -1230,7 +1296,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         }
         const prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.sql, conn, effectiveDbType, executionDatabase);
         try {
-          const { result, hasMorePages } = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs);
+          const { result, hasMorePages, totalRows, totalPages } = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs);
           const resolvedMeta = await prepared.editabilityPromise(result);
           const editability = resolvedMeta.editability;
           const baselineRows = cloneRows(result.rows as CellValue[][]);
@@ -1268,6 +1334,8 @@ export const useTestSheetStore = defineStore("testSheet", () => {
             page: 1,
             pageSize,
             hasMorePages,
+            totalRows,
+            totalPages,
           };
           if (prevSec && prevSec.columns.join("\0") === columns.join("\0") && prevSec.userHiddenColumnIndexes?.length) {
             const backendHidden = new Set(hiddenColumnIndexes);
@@ -1340,13 +1408,15 @@ export const useTestSheetStore = defineStore("testSheet", () => {
 
     sec.isLoadingPage = true;
     try {
-      const { result, hasMorePages } = await fetchPaginatedStatementPage(session.connectionId, session.database, sec.executedSql, session.databaseType, session.schema, session.catalog, targetPage, pageSize, timeoutSecs);
+      const { result, hasMorePages, totalRows, totalPages } = await fetchPaginatedStatementPage(session.connectionId, session.database, sec.executedSql, session.databaseType, session.schema, session.catalog, targetPage, pageSize, timeoutSecs, sec.totalRows);
       if (result.execution_error) {
         throw new Error(formatError(result.error));
       }
       sec.page = targetPage;
       sec.pageSize = pageSize;
       sec.hasMorePages = hasMorePages;
+      if (totalRows !== undefined) sec.totalRows = totalRows;
+      if (totalPages !== undefined) sec.totalPages = totalPages;
       sec.baselineRows = cloneRows(result.rows as CellValue[][]);
       sec.workingRows = cloneRows(result.rows as CellValue[][]);
       sec.dirtyRows = {};
@@ -1789,6 +1859,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     pasteMatrix,
     clearRangeValues,
     fillDownRange,
+    adjustDatesInRange,
     fillRangeFromSource,
     applyStyleToRange,
     toggleStyleFlagOnRange,
