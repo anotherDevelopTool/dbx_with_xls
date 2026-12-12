@@ -2862,6 +2862,8 @@ pub fn run() {
             commands::query::analyze_sql_references,
             commands::query::find_statement_at_cursor,
             commands::query::prepare_query_pagination_execution_plan,
+            commands::query::analyze_test_sheet_sql_decomposition,
+            commands::query::build_test_sheet_correlated_table_sql,
             commands::query::build_sorted_query_sql,
             commands::query::build_explain_sql,
             commands::query::get_explain_info,

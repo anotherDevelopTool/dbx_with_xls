@@ -133,6 +133,19 @@ pub struct PrepareQueryPaginationExecutionPlanRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AnalyzeTestSheetSqlDecompositionRequest {
+    pub sql: String,
+    pub database_type: Option<dbx_core::models::connection::DatabaseType>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildTestSheetCorrelatedTableSqlRequest {
+    pub request: dbx_core::test_sheet_sql::TestSheetCorrelatedTableSqlRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BuildSortedQuerySqlRequest {
     pub options: dbx_core::query_result_sql::SortedQuerySqlOptions,
 }
@@ -1177,6 +1190,18 @@ pub async fn prepare_query_pagination_execution_plan(
     Json(req): Json<PrepareQueryPaginationExecutionPlanRequest>,
 ) -> Json<dbx_core::query_result_sql::QueryPaginationExecutionPlan> {
     Json(dbx_core::query_result_sql::build_query_pagination_execution_plan(req.options))
+}
+
+pub async fn analyze_test_sheet_sql_decomposition(
+    Json(req): Json<AnalyzeTestSheetSqlDecompositionRequest>,
+) -> Json<dbx_core::test_sheet_sql::TestSheetSqlDecompositionPlan> {
+    Json(dbx_core::test_sheet_sql::analyze_test_sheet_sql_decomposition(&req.sql, req.database_type))
+}
+
+pub async fn build_test_sheet_correlated_table_sql(
+    Json(req): Json<BuildTestSheetCorrelatedTableSqlRequest>,
+) -> Json<Option<String>> {
+    Json(dbx_core::test_sheet_sql::build_test_sheet_correlated_table_sql(&req.request))
 }
 
 pub async fn build_sorted_query_sql(

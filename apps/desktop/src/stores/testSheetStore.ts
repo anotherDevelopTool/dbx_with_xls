@@ -34,7 +34,7 @@ import { cellsEqual, computeTestSheetSectionDiff } from "@/lib/testSheet/testShe
 import { applyDateDeltaToCell, type DateTimeDelta } from "@/lib/testSheet/testSheetDate";
 import { executeTestSheetFullSyncPlan, executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount } from "@/lib/testSheet/testSheetImport";
 import { getSectionPrimaryKeyColumnIndexes, getSectionVisibleColumnIndexes, mergeTestSheetCellStyle, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle, resolveSectionVisualRow } from "@/lib/testSheet/testSheetSelection";
-import { deriveTestSheetStatementTitle, extractTestSheetStatements } from "@/lib/testSheet/testSheetSql";
+import { computeDefaultHiddenColumnIndexes, deriveTestSheetStatementTitle, extractTestSheetStatements } from "@/lib/testSheet/testSheetSql";
 import type { ColumnInfo, ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
 import type { TestSheetActiveSelection, TestSheetCellStyle, TestSheetImportPlan, TestSheetSection, TestSheetSectionEditability, TestSheetSession, TestSheetViewMode, TestSheetVisualRange } from "@/types/testSheet";
 
@@ -1289,19 +1289,101 @@ export const useTestSheetStore = defineStore("testSheet", () => {
 
       const timeoutSecs = queryTimeoutSecsForConnection(conn, settingsStore.editorSettings.globalQueryTimeoutSecs);
       const previousSections = existingSession?.sections ?? [];
-      const builtSections: TestSheetSection[] = [];
+
+      interface ExpandedExtractionTask {
+        statementIndex: number;
+        sql: string;
+        fallbackSql?: string;
+        title: string;
+        defaultVisibilityRule?: {
+          referencedColumns: string[];
+          ambiguousColumns: string[];
+          hasSelectStar: boolean;
+        };
+      }
+
+      const extractionTasks: ExpandedExtractionTask[] = [];
       for (const stmt of statements) {
+        const decomposition = await api.analyzeTestSheetSqlDecomposition(stmt.sql, effectiveDbType).catch(() => null);
+        if (decomposition?.shouldDecompose && decomposition.tables.length > 0) {
+          for (const tableTarget of decomposition.tables) {
+            const tableTitle = tableTarget.schema ? `${tableTarget.schema}.${tableTarget.tableName}` : tableTarget.tableName;
+            let targetSql = tableTarget.fallbackSql;
+            if (decomposition.tables.length > 1 && effectiveDbType) {
+              try {
+                const metaReq = resolveSectionMetadataTarget(sourceTab, { key: tableTarget.tableName, schema: tableTarget.schema ?? undefined, tableName: tableTarget.tableName }, conn, effectiveDbType, executionDatabase);
+                const loaded = await loadTableColumns({
+                  connectionId: metaReq.connectionId,
+                  database: metaReq.database,
+                  schema: metaReq.schema,
+                  tableName: metaReq.tableName,
+                  databaseType: metaReq.databaseType,
+                  driverProfile: metaReq.driverProfile,
+                  catalog: metaReq.catalog,
+                });
+                const primaryKeys = loaded.columns.filter((c) => c.is_primary_key).map((c) => c.name);
+                if (primaryKeys.length > 0) {
+                  const correlated = await api
+                    .buildTestSheetCorrelatedTableSql({
+                      sql: stmt.sql,
+                      databaseType: effectiveDbType,
+                      schema: tableTarget.schema,
+                      tableName: tableTarget.tableName,
+                      primaryKeys,
+                    })
+                    .catch(() => null);
+                  if (correlated) {
+                    targetSql = correlated;
+                  }
+                }
+              } catch {
+                // Fall back to static single-table SQL when metadata or correlation fails.
+              }
+            }
+            extractionTasks.push({
+              statementIndex: extractionTasks.length,
+              sql: targetSql,
+              fallbackSql: targetSql !== tableTarget.fallbackSql ? tableTarget.fallbackSql : undefined,
+              title: tableTitle,
+              defaultVisibilityRule: {
+                referencedColumns: tableTarget.referencedColumns,
+                ambiguousColumns: decomposition.ambiguousColumns,
+                hasSelectStar: tableTarget.hasSelectStar,
+              },
+            });
+          }
+        } else {
+          extractionTasks.push({
+            statementIndex: extractionTasks.length,
+            sql: stmt.sql,
+            title: stmt.title,
+          });
+        }
+      }
+
+      if (session.exportProgress) {
+        session.exportProgress.totalStatements = extractionTasks.length;
+        session.exportProgress.currentTitle = extractionTasks[0]?.title ?? "";
+      }
+
+      const builtSections: TestSheetSection[] = [];
+      for (const stmt of extractionTasks) {
         if (session.exportProgress) {
           session.exportProgress.currentTitle = stmt.title;
         }
-        const prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.sql, conn, effectiveDbType, executionDatabase);
+        let prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.sql, conn, effectiveDbType, executionDatabase);
         try {
-          const { result, hasMorePages, totalRows, totalPages } = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs);
+          let pageData = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs);
+          if (pageData.result.execution_error && stmt.fallbackSql) {
+            prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.fallbackSql, conn, effectiveDbType, executionDatabase);
+            pageData = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs);
+          }
+          const { result, hasMorePages, totalRows, totalPages } = pageData;
           const resolvedMeta = await prepared.editabilityPromise(result);
           const editability = resolvedMeta.editability;
           const baselineRows = cloneRows(result.rows as CellValue[][]);
           const workingRows = cloneRows(result.rows as CellValue[][]);
-          const title = deriveTestSheetStatementTitle(stmt.sql, stmt.statementIndex, effectiveDbType, result);
+          const title = stmt.defaultVisibilityRule ? stmt.title : deriveTestSheetStatementTitle(stmt.sql, stmt.statementIndex, effectiveDbType, result);
           const prevSec = previousSections.find((item) => item.statementIndex === stmt.statementIndex && item.title === title);
           const columns = [...result.columns];
           const hiddenColumnIndexes = [...(result.hidden_column_indexes ?? [])];
@@ -1341,6 +1423,17 @@ export const useTestSheetStore = defineStore("testSheet", () => {
             const backendHidden = new Set(hiddenColumnIndexes);
             const pkIndexes = getSectionPrimaryKeyColumnIndexes(candidateSection);
             candidateSection.userHiddenColumnIndexes = prevSec.userHiddenColumnIndexes.filter((idx) => idx >= 0 && idx < columns.length && !backendHidden.has(idx) && !pkIndexes.has(idx));
+          } else if (stmt.defaultVisibilityRule && columns.length > 0 && !result.execution_error) {
+            const pkIndexes = getSectionPrimaryKeyColumnIndexes(candidateSection);
+            candidateSection.userHiddenColumnIndexes = computeDefaultHiddenColumnIndexes({
+              columns,
+              hiddenColumnIndexes,
+              primaryKeyColumnIndexes: pkIndexes,
+              referencedColumns: stmt.defaultVisibilityRule.referencedColumns,
+              ambiguousColumns: stmt.defaultVisibilityRule.ambiguousColumns,
+              hasSelectStar: stmt.defaultVisibilityRule.hasSelectStar,
+              columnMetadata: editability.tableMeta?.columns,
+            });
           }
           builtSections.push(candidateSection);
         } catch (err) {
@@ -1377,9 +1470,9 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         const completed = builtSections.length;
         const elapsedMs = Date.now() - startedAt;
         const avgPerStmt = completed > 0 ? elapsedMs / completed : 0;
-        const remaining = statements.length - completed;
+        const remaining = extractionTasks.length - completed;
         session.exportProgress = {
-          totalStatements: statements.length,
+          totalStatements: extractionTasks.length,
           completedStatements: completed,
           currentTitle: stmt.title,
           startedAt,

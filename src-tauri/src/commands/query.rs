@@ -862,6 +862,21 @@ pub fn prepare_query_pagination_execution_plan(
 }
 
 #[tauri::command]
+pub fn analyze_test_sheet_sql_decomposition(
+    sql: String,
+    database_type: Option<DatabaseType>,
+) -> Result<dbx_core::test_sheet_sql::TestSheetSqlDecompositionPlan, String> {
+    Ok(dbx_core::test_sheet_sql::analyze_test_sheet_sql_decomposition(&sql, database_type))
+}
+
+#[tauri::command]
+pub fn build_test_sheet_correlated_table_sql(
+    request: dbx_core::test_sheet_sql::TestSheetCorrelatedTableSqlRequest,
+) -> Result<Option<String>, String> {
+    Ok(dbx_core::test_sheet_sql::build_test_sheet_correlated_table_sql(&request))
+}
+
+#[tauri::command]
 pub fn build_sorted_query_sql(
     options: dbx_core::query_result_sql::SortedQuerySqlOptions,
 ) -> Result<dbx_core::query_result_sql::QuerySqlBuildResult, String> {

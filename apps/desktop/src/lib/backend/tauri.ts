@@ -2634,6 +2634,39 @@ export async function prepareQueryPaginationExecutionPlan(options: QueryPaginati
   return invoke("prepare_query_pagination_execution_plan", { options });
 }
 
+export interface TestSheetDecomposedTable {
+  database?: string | null;
+  schema?: string | null;
+  tableName: string;
+  sqlTableRef: string;
+  qualifiers: string[];
+  referencedColumns: string[];
+  hasSelectStar: boolean;
+  fallbackSql: string;
+}
+
+export interface TestSheetSqlDecompositionPlan {
+  shouldDecompose: boolean;
+  tables: TestSheetDecomposedTable[];
+  ambiguousColumns: string[];
+}
+
+export interface TestSheetCorrelatedTableSqlRequest {
+  sql: string;
+  databaseType?: DatabaseType;
+  schema?: string | null;
+  tableName: string;
+  primaryKeys: string[];
+}
+
+export async function analyzeTestSheetSqlDecomposition(sql: string, databaseType?: DatabaseType): Promise<TestSheetSqlDecompositionPlan> {
+  return invoke("analyze_test_sheet_sql_decomposition", { sql, databaseType });
+}
+
+export async function buildTestSheetCorrelatedTableSql(request: TestSheetCorrelatedTableSqlRequest): Promise<string | null> {
+  return invoke("build_test_sheet_correlated_table_sql", { request });
+}
+
 export async function buildSortedQuerySql(options: SortedQuerySqlOptions): Promise<QuerySqlBuildResult> {
   return invoke("build_sorted_query_sql", { options });
 }

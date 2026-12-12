@@ -2068,6 +2068,14 @@ export async function prepareQueryPaginationExecutionPlan(options: QueryPaginati
   return post("/api/query/prepare-pagination-plan", { options });
 }
 
+export async function analyzeTestSheetSqlDecomposition(sql: string, databaseType?: DatabaseType): Promise<import("./tauri").TestSheetSqlDecompositionPlan> {
+  return post("/api/query/analyze-test-sheet-decomposition", { sql, databaseType });
+}
+
+export async function buildTestSheetCorrelatedTableSql(request: import("./tauri").TestSheetCorrelatedTableSqlRequest): Promise<string | null> {
+  return post("/api/query/build-test-sheet-correlated-sql", { request });
+}
+
 export async function buildSortedQuerySql(options: SortedQuerySqlOptions): Promise<QuerySqlBuildResult> {
   return post("/api/query/build-sorted-sql", { options });
 }

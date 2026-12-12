@@ -128,6 +128,7 @@ pub use dbx_sql::sql_parser;
 pub use dbx_sql::sql_risk;
 pub(crate) use dbx_sql::sqlserver_temporal;
 pub use dbx_sql::tdengine_export_sql;
+pub use dbx_sql::test_sheet_sql;
 pub use dbx_types::types;
 pub use host::update;
 pub use persistence::state_persistence;

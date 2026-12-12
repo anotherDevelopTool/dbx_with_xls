@@ -933,6 +933,8 @@ async fn serve() -> Result<(), String> {
         .route("/query/analyze-sql-references", post(routes::query::analyze_sql_references))
         .route("/query/find-statement-at-cursor", post(routes::query::find_statement_at_cursor))
         .route("/query/prepare-pagination-plan", post(routes::query::prepare_query_pagination_execution_plan))
+        .route("/query/analyze-test-sheet-decomposition", post(routes::query::analyze_test_sheet_sql_decomposition))
+        .route("/query/build-test-sheet-correlated-sql", post(routes::query::build_test_sheet_correlated_table_sql))
         .route("/query/build-sorted-sql", post(routes::query::build_sorted_query_sql))
         .route("/query/build-explain-sql", post(routes::query::build_explain_sql))
         .route("/query/build-dropped-file-preview-sql", post(routes::query::build_dropped_file_preview_sql))
