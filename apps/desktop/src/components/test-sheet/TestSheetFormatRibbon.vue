@@ -212,7 +212,7 @@ function handleRedo() {
 </script>
 
 <template>
-  <div class="shrink-0 border-b bg-background/95 px-4 py-1.5 space-y-1.5">
+  <div class="mx-3 mt-2 shrink-0 rounded-lg border border-slate-300/90 bg-background px-3 py-1.5 space-y-1.5 shadow-[0_2px_8px_rgba(15,23,42,0.08)] dark:border-slate-700/80 dark:shadow-[0_2px_10px_rgba(0,0,0,0.45)]">
     <div class="flex flex-wrap items-center gap-1 text-xs">
       <div class="flex items-center gap-0.5 pr-1.5 border-r border-border/60">
         <Button variant="ghost" size="icon" class="h-6 w-6" :title="`${t('testSheet.undo')} (Ctrl+Z)`" :disabled="!testSheetStore.canUndo(activeSection?.id)" @click="handleUndo">

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowLeft, BookmarkCheck, ChevronsDownUp, ChevronsUpDown, DatabaseZap, FileSpreadsheet, GitCompareArrows, Loader2, RotateCw, Upload } from "@lucide/vue";
+import { ArrowLeft, BookmarkCheck, ChevronsDownUp, ChevronsUpDown, Clock, DatabaseZap, FileSpreadsheet, GitCompareArrows, Loader2, Palette, RotateCw, Tag, Upload } from "@lucide/vue";
 import ExcelActionIcon from "@/components/icons/ExcelActionIcon.vue";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -11,6 +11,7 @@ import { useToast } from "@/composables/useToast";
 import { sectionChangeCounts, sessionTotalChangeCount, sessionTotalFullSyncCount } from "@/lib/testSheet/testSheetImport";
 import TestSheetTableSection from "./TestSheetTableSection.vue";
 import TestSheetDiffSection from "./TestSheetDiffSection.vue";
+import TestSheetChartView from "./TestSheetChartView.vue";
 import TestSheetImportPreviewDialog from "./TestSheetImportPreviewDialog.vue";
 import TestSheetFormatRibbon from "./TestSheetFormatRibbon.vue";
 import type { QueryTab } from "@/types/database";
@@ -28,12 +29,54 @@ const testSheetStore = useTestSheetStore();
 const importDialogOpen = ref(false);
 const importDialogMode = ref<TestSheetImportMode>("changes");
 const onlyChangedDiff = ref(true);
+const showFormatRibbon = ref(false);
 const isExcelComExporting = ref(false);
 const isExcelComReading = ref(false);
+const sectionsContainerRef = ref<HTMLElement | null>(null);
+let sectionsResizeObserver: ResizeObserver | null = null;
 
 const session = computed(() => testSheetStore.getSession(props.tab.testSheetSessionId));
 const totalChanges = computed(() => (session.value ? sessionTotalChangeCount(session.value) : 0));
 const totalFullSyncRows = computed(() => (session.value ? sessionTotalFullSyncCount(session.value) : 0));
+
+function applyProportionalHeights() {
+  const s = session.value;
+  const el = sectionsContainerRef.value;
+  if (!s || !el || s.viewMode !== "sheet") return;
+  const h = el.clientHeight;
+  if (h > 0) {
+    testSheetStore.rebalanceSectionHeights(s.id, h);
+  }
+}
+
+watch(
+  sectionsContainerRef,
+  (el) => {
+    sectionsResizeObserver?.disconnect();
+    if (el && typeof ResizeObserver !== "undefined") {
+      if (!sectionsResizeObserver) {
+        sectionsResizeObserver = new ResizeObserver(() => {
+          applyProportionalHeights();
+        });
+      }
+      sectionsResizeObserver.observe(el);
+      void nextTick(applyProportionalHeights);
+    }
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(() => {
+  sectionsResizeObserver?.disconnect();
+  sectionsResizeObserver = null;
+});
+
+watch(
+  () => [session.value?.id, session.value?.viewMode, session.value?.isExporting, session.value?.sections.map((s) => `${s.id}:${s.workingRows.length}:${s.newRows.length}:${s.collapsed}`).join(",")],
+  () => {
+    void nextTick(applyProportionalHeights);
+  },
+);
 
 function openApplyDialog(mode: TestSheetImportMode) {
   importDialogMode.value = mode;
@@ -67,6 +110,15 @@ const visibleDiffSections = computed(() => {
   return changed.length > 0 ? changed : s.sections;
 });
 
+const showCodeCommentLabels = computed({
+  get: () => session.value?.showCodeCommentLabels !== false,
+  set: (value: boolean) => {
+    if (session.value) {
+      session.value.showCodeCommentLabels = value;
+    }
+  },
+});
+
 function formatTimestamp(ms: number | undefined): string {
   if (!ms) return "";
   return new Date(ms).toLocaleTimeString();
@@ -81,6 +133,13 @@ function scrollToSection(sectionId: string) {
   const prefix = session.value?.viewMode === "diff" ? "test-sheet-diff-" : "test-sheet-section-";
   const el = document.getElementById(`${prefix}${sectionId}`);
   el?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function jumpToSheetSection(sectionId: string) {
+  if (!session.value) return;
+  testSheetStore.setViewMode(session.value.id, "sheet");
+  await nextTick();
+  scrollToSection(sectionId);
 }
 
 async function handleDiff() {
@@ -184,13 +243,13 @@ async function handleReadFromExcelCom() {
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 flex-col bg-background">
+  <div class="flex h-full min-h-0 flex-col bg-slate-100/90 dark:bg-slate-950/70">
     <div v-if="!session" class="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
       {{ t("testSheet.sessionExpired") }}
     </div>
 
     <template v-else>
-      <div class="shrink-0 border-b bg-muted/20 px-4 py-2 space-y-2">
+      <div class="mx-3 mt-2.5 shrink-0 rounded-lg border border-slate-300/90 bg-background px-3.5 py-2 space-y-2 shadow-[0_2px_8px_rgba(15,23,42,0.08)] dark:border-slate-700/80 dark:shadow-[0_2px_10px_rgba(0,0,0,0.45)]">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <FileSpreadsheet class="h-4 w-4 text-blue-600 dark:text-blue-400" />
@@ -324,6 +383,51 @@ async function handleReadFromExcelCom() {
               <ExcelActionIcon v-else direction="import" class="h-4 w-4" />
             </Button>
 
+            <Button
+              size="icon"
+              variant="ghost"
+              class="h-7 w-7 border"
+              :class="showFormatRibbon ? 'border-blue-300 bg-blue-100/90 text-blue-700 hover:bg-blue-200/80 hover:text-blue-800 dark:border-blue-700 dark:bg-blue-900/50 dark:text-blue-200' : 'border-transparent text-muted-foreground hover:bg-accent hover:text-foreground'"
+              :title="showFormatRibbon ? t('testSheet.hideFormatRibbonTooltip') : t('testSheet.showFormatRibbonTooltip')"
+              :aria-label="t('testSheet.formatRibbonToggle')"
+              :aria-pressed="showFormatRibbon"
+              @click="showFormatRibbon = !showFormatRibbon"
+            >
+              <Palette class="h-3.5 w-3.5" />
+            </Button>
+
+            <Button
+              size="icon"
+              variant="ghost"
+              class="h-7 w-7 border"
+              :class="
+                showCodeCommentLabels ? 'border-blue-200 bg-blue-100/90 text-blue-700 hover:bg-blue-200/80 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-900/45 dark:text-blue-200 dark:hover:bg-blue-900/60' : 'border-transparent text-muted-foreground hover:bg-accent hover:text-foreground'
+              "
+              :title="t('testSheet.showCodeMeaningsTooltip')"
+              :aria-label="t('testSheet.showCodeMeanings')"
+              :aria-pressed="showCodeCommentLabels"
+              @click="showCodeCommentLabels = !showCodeCommentLabels"
+            >
+              <Tag class="h-3.5 w-3.5" />
+            </Button>
+
+            <Button
+              size="icon"
+              variant="ghost"
+              class="h-7 w-7 border"
+              :class="
+                session.viewMode === 'chart'
+                  ? 'border-blue-200 bg-blue-100/90 text-blue-700 hover:bg-blue-200/80 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-900/45 dark:text-blue-200 dark:hover:bg-blue-900/60'
+                  : 'border-transparent text-muted-foreground hover:bg-accent hover:text-foreground'
+              "
+              :title="t('testSheet.chartTimelineTitle')"
+              :aria-label="t('testSheet.chartView')"
+              :aria-pressed="session.viewMode === 'chart'"
+              @click="testSheetStore.setViewMode(session.id, session.viewMode === 'chart' ? 'sheet' : 'chart')"
+            >
+              <Clock class="h-3.5 w-3.5" />
+            </Button>
+
             <Button variant="ghost" size="icon" class="h-7 w-7" :title="t('testSheet.expandAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, false)">
               <ChevronsUpDown class="h-3.5 w-3.5" />
             </Button>
@@ -369,9 +473,20 @@ async function handleReadFromExcelCom() {
                 })
               }}
             </span>
-            <span v-if="formatRemainingEta(session.exportProgress.estimatedRemainingMs)" class="tabular-nums text-muted-foreground">
-              {{ t("testSheet.extractEta", { eta: formatRemainingEta(session.exportProgress.estimatedRemainingMs) }) }}
-            </span>
+            <div class="flex items-center gap-2">
+              <span v-if="formatRemainingEta(session.exportProgress.estimatedRemainingMs)" class="tabular-nums text-muted-foreground">
+                {{ t("testSheet.extractEta", { eta: formatRemainingEta(session.exportProgress.estimatedRemainingMs) }) }}
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                class="h-5 border-red-300/80 bg-background px-2 text-[10px] text-red-600 hover:bg-red-50 hover:text-red-700 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/50"
+                :disabled="session.exportProgress.isCancelling"
+                @click="testSheetStore.cancelExport(session.id)"
+              >
+                {{ session.exportProgress.isCancelling ? t("testSheet.cancellingExport") : t("testSheet.cancelExport") }}
+              </Button>
+            </div>
           </div>
           <div class="h-1.5 w-full overflow-hidden rounded-full bg-blue-200/70 dark:bg-blue-900/50">
             <div class="h-full bg-blue-600 transition-all duration-200 dark:bg-blue-400" :style="{ width: `${exportProgressPercent}%` }" />
@@ -379,16 +494,21 @@ async function handleReadFromExcelCom() {
         </div>
       </div>
 
-      <TestSheetFormatRibbon v-if="session.viewMode === 'sheet' && !session.isExporting" :session="session" />
+      <TestSheetFormatRibbon v-if="session.viewMode === 'sheet' && showFormatRibbon" :session="session" />
 
-      <div class="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
-        <div v-if="session.isExporting" class="flex items-center gap-2 rounded-md border p-4 text-xs text-muted-foreground">
-          <Loader2 class="h-4 w-4 animate-spin" />
-          {{ t("testSheet.exporting") }}
-        </div>
-
-        <template v-else-if="session.viewMode === 'sheet'">
+      <div ref="sectionsContainerRef" class="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-4">
+        <template v-if="session.viewMode === 'sheet'">
+          <div v-if="session.exportCancelled" class="flex items-center justify-between gap-2 rounded-md border border-amber-300/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-200">
+            <span>{{ t("testSheet.exportCancelledNotice", { count: session.sections.length }) }}</span>
+            <Button size="sm" variant="ghost" class="h-6 px-2 text-[11px]" @click="handleReExport">
+              {{ t("testSheet.reExport") }}
+            </Button>
+          </div>
           <TestSheetTableSection v-for="sec in session.sections" :key="sec.id" :session-id="session.id" :section="sec" />
+        </template>
+
+        <template v-else-if="session.viewMode === 'chart'">
+          <TestSheetChartView :session="session" @jump-to-section="jumpToSheetSection" />
         </template>
 
         <template v-else>

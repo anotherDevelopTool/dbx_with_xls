@@ -707,9 +707,65 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     }
   }
 
+  const manualHeightSections = new Set<string>();
+
+  function computeTargetSectionHeightPx(rowCount: number): number {
+    const visibleRows = Math.min(20, Math.max(0, rowCount)) + 1;
+    return 72 + visibleRows * 28;
+  }
+
   function setSectionHeight(sessionId: string, sectionId: string, heightPx: number) {
     const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
-    if (section) section.heightPx = Math.max(160, Math.min(760, Math.round(heightPx)));
+    if (section) {
+      manualHeightSections.add(sectionId);
+      section.heightPx = Math.max(88, Math.min(2000, Math.round(heightPx)));
+    }
+  }
+
+  function rebalanceSectionHeights(sessionId: string, containerHeightPx: number) {
+    const session = sessions.value[sessionId];
+    if (!session || session.sections.length === 0 || containerHeightPx <= 0) return;
+    const active = session.sections.filter((s) => !s.collapsed && !manualHeightSections.has(s.id));
+    if (active.length === 0) return;
+
+    const chromePerSection = 54;
+    const paddingAndGaps = 32 + Math.max(0, session.sections.length - 1) * 16;
+    const manualUsed = session.sections.filter((s) => !s.collapsed && manualHeightSections.has(s.id)).reduce((sum, s) => sum + s.heightPx + chromePerSection, 0);
+    const collapsedUsed = session.sections.filter((s) => s.collapsed).length * 40;
+    const availableBodyPx = Math.max(0, containerHeightPx - paddingAndGaps - manualUsed - collapsedUsed - active.length * chromePerSection);
+
+    const items = active.map((sec) => {
+      const rowCount = sec.workingRows.length + sec.newRows.length;
+      const weight = Math.max(1, Math.min(20, rowCount));
+      const minRequiredPx = computeTargetSectionHeightPx(rowCount);
+      return { sec, rowCount, weight, minRequiredPx };
+    });
+
+    const totalRequired = items.reduce((sum, it) => sum + it.minRequiredPx, 0);
+
+    if (totalRequired < availableBodyPx) {
+      const extra = availableBodyPx - totalRequired;
+      const hasMultiRow = items.some((other) => other.rowCount > 1);
+      const multiWeight = items.reduce((sum, it) => sum + (it.rowCount <= 1 && hasMultiRow ? 0 : it.weight), 0) || 1;
+      let assigned = 0;
+      for (const it of items) {
+        const share = !hasMultiRow ? extra / items.length : it.rowCount <= 1 ? 0 : (it.weight / multiWeight) * extra;
+        const h = Math.round(it.minRequiredPx + share);
+        it.sec.heightPx = h;
+        assigned += h;
+      }
+      // Absorb any rounding delta into the last active section so no bottom gap remains
+      const delta = availableBodyPx - assigned;
+      if (delta !== 0 && items.length > 0) {
+        const last = items[items.length - 1]!;
+        last.sec.heightPx = Math.max(last.minRequiredPx, last.sec.heightPx + delta);
+      }
+    } else {
+      // Guarantee each section displays min(actualRows, 20) + 1 rows; outer container scrolls if needed
+      for (const it of items) {
+        it.sec.heightPx = it.minRequiredPx;
+      }
+    }
   }
 
   function setSectionCustomKeyColumns(sessionId: string, sectionId: string, keyColumns: string[]) {
@@ -1121,8 +1177,10 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     }
   }
 
-  async function executeSingleStatement(connectionId: string, database: string, sql: string, schema: string | undefined, catalog: string | undefined, timeoutSecs: number, maxRows: number | undefined): Promise<QueryResult> {
-    const results = await api.executeMulti(connectionId, database, sql, schema, uuid(), {
+  async function executeSingleStatement(connectionId: string, database: string, sql: string, schema: string | undefined, catalog: string | undefined, timeoutSecs: number, maxRows: number | undefined, onExecutionId?: (executionId: string) => void): Promise<QueryResult> {
+    const executionId = uuid();
+    onExecutionId?.(executionId);
+    const results = await api.executeMulti(connectionId, database, sql, schema, executionId, {
       maxRows,
       catalog,
       timeoutSecs,
@@ -1142,6 +1200,8 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     pageSize: number,
     timeoutSecs: number,
     knownTotalRows?: number,
+    onExecutionId?: (executionId: string) => void,
+    shouldAbort?: () => boolean,
   ): Promise<{ result: QueryResult; hasMorePages: boolean; totalRows?: number; totalPages?: number }> {
     let sqlToRun = sql;
     let stripRowNumCol: string | undefined;
@@ -1164,7 +1224,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       // Fallback to direct statement execution capped at pageSize + 1.
     }
 
-    const raw = await executeSingleStatement(connectionId, database, sqlToRun, schema, catalog, timeoutSecs, pageSize + 1);
+    const raw = await executeSingleStatement(connectionId, database, sqlToRun, schema, catalog, timeoutSecs, pageSize + 1, onExecutionId);
     const definitelyHasMore = raw.rows.length > pageSize || Boolean(raw.has_more) || Boolean(raw.truncated);
     // When sqlToRun is server-paginated (LIMIT pageSize) without pageProbeSql, a full page may have more rows.
     const mayHaveMore = !definitelyHasMore && raw.rows.length === pageSize;
@@ -1194,9 +1254,9 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       totalPages = totalRows !== undefined ? Math.max(1, Math.ceil(totalRows / pageSize)) : Math.max(1, page);
       hasMorePages = false;
     } else {
-      if (totalRows === undefined && countSql) {
+      if (totalRows === undefined && countSql && !shouldAbort?.()) {
         try {
-          const countRes = await executeSingleStatement(connectionId, database, countSql, schema, catalog, timeoutSecs, 1);
+          const countRes = await executeSingleStatement(connectionId, database, countSql, schema, catalog, timeoutSecs, 1, onExecutionId);
           const rawCount = countRes.rows[0]?.[0];
           const parsedCount = rawCount !== null && rawCount !== undefined ? Number(rawCount) : Number.NaN;
           if (Number.isFinite(parsedCount) && parsedCount >= 0) {
@@ -1226,6 +1286,24 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       totalRows,
       totalPages,
     };
+  }
+
+  const cancelledExportSessions = new Set<string>();
+  const activeExportExecutionIds = new Map<string, string>();
+
+  async function cancelExport(sessionId: string): Promise<void> {
+    cancelledExportSessions.add(sessionId);
+    const session = sessions.value[sessionId];
+    if (session) {
+      session.exportCancelled = true;
+      if (session.exportProgress) {
+        session.exportProgress.isCancelling = true;
+      }
+    }
+    const execId = activeExportExecutionIds.get(sessionId);
+    if (execId) {
+      await api.cancelQuery(execId).catch(() => {});
+    }
   }
 
   async function exportFromQueryTab(sourceTabId: string, sqlOverride?: string, pageSizeOverride?: number): Promise<TestSheetSession | null> {
@@ -1265,6 +1343,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       viewMode: "sheet",
       pageSize,
       isExporting: true,
+      exportCancelled: false,
       exportProgress: {
         totalStatements: statements.length,
         completedStatements: 0,
@@ -1278,7 +1357,10 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     };
     sessions.value[sessionId] = rawSession;
     sourceTabToSessionId.value[sourceTabId] = sessionId;
+    cancelledExportSessions.delete(sessionId);
+    activeExportExecutionIds.delete(sessionId);
     const session = sessions.value[sessionId]!;
+    const isCancelled = () => cancelledExportSessions.has(sessionId);
 
     try {
       queryStore.openTestSheetTab({
@@ -1304,9 +1386,12 @@ export const useTestSheetStore = defineStore("testSheet", () => {
 
       const extractionTasks: ExpandedExtractionTask[] = [];
       for (const stmt of statements) {
+        if (isCancelled()) break;
         const decomposition = await api.analyzeTestSheetSqlDecomposition(stmt.sql, effectiveDbType).catch(() => null);
+        if (isCancelled()) break;
         if (decomposition?.shouldDecompose && decomposition.tables.length > 0) {
           for (const tableTarget of decomposition.tables) {
+            if (isCancelled()) break;
             const tableTitle = tableTarget.schema ? `${tableTarget.schema}.${tableTarget.tableName}` : tableTarget.tableName;
             let targetSql = tableTarget.fallbackSql;
             if (decomposition.tables.length > 1 && effectiveDbType) {
@@ -1368,15 +1453,23 @@ export const useTestSheetStore = defineStore("testSheet", () => {
 
       const builtSections: TestSheetSection[] = [];
       for (const stmt of extractionTasks) {
+        if (isCancelled()) break;
         if (session.exportProgress) {
           session.exportProgress.currentTitle = stmt.title;
         }
         let prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.sql, conn, effectiveDbType, executionDatabase);
+        if (isCancelled()) break;
         try {
-          let pageData = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs);
+          const trackExecutionId = (execId: string) => {
+            activeExportExecutionIds.set(sessionId, execId);
+          };
+          let pageData = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs, undefined, trackExecutionId, isCancelled);
+          if (isCancelled()) break;
           if (pageData.result.execution_error && stmt.fallbackSql) {
             prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.fallbackSql, conn, effectiveDbType, executionDatabase);
-            pageData = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs);
+            if (isCancelled()) break;
+            pageData = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs, undefined, trackExecutionId, isCancelled);
+            if (isCancelled()) break;
           }
           const { result, hasMorePages, totalRows, totalPages } = pageData;
           const resolvedMeta = await prepared.editabilityPromise(result);
@@ -1412,7 +1505,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
             error: result.execution_error ? formatError(result.error) : undefined,
             executionTimeMs: result.execution_time_ms ?? 0,
             collapsed: false,
-            heightPx: Math.min(340, Math.max(180, 68 + result.rows.length * 30)),
+            heightPx: computeTargetSectionHeightPx(result.rows.length),
             page: 1,
             pageSize,
             hasMorePages,
@@ -1437,6 +1530,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
           }
           builtSections.push(candidateSection);
         } catch (err) {
+          if (isCancelled()) break;
           builtSections.push({
             id: uuid(),
             statementIndex: stmt.statementIndex,
@@ -1483,6 +1577,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       session.exportedAt = Date.now();
       return session;
     } finally {
+      activeExportExecutionIds.delete(sessionId);
       session.isExporting = false;
       session.exportProgress = undefined;
     }
@@ -1958,6 +2053,8 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     toggleStyleFlagOnRange,
     clearFormattingInRange,
     exportFromQueryTab,
+    cancelExport,
+    rebalanceSectionHeights,
     loadSectionPage,
     setSessionPageSize,
     diffSession,

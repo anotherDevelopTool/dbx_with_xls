@@ -5,7 +5,7 @@ import type { DataGridTableMeta } from "@/lib/dataGrid/dataGridSql";
 import type { QueryEditabilityReason } from "@/lib/sql/sqlAnalysis";
 import type { DatabaseType } from "@/types/database";
 
-export type TestSheetViewMode = "sheet" | "diff";
+export type TestSheetViewMode = "sheet" | "diff" | "chart";
 
 export type TestSheetCellAlign = "left" | "center" | "right";
 
@@ -144,6 +144,7 @@ export interface TestSheetExportProgress {
   currentTitle: string;
   startedAt: number;
   estimatedRemainingMs: number | null;
+  isCancelling?: boolean;
 }
 
 export interface TestSheetSession {
@@ -160,7 +161,10 @@ export interface TestSheetSession {
   lastImportAt?: number;
   viewMode: TestSheetViewMode;
   pageSize?: number;
+  /** Whether cell values with comment code mappings render as "code：meaning" (default: true). */
+  showCodeCommentLabels?: boolean;
   isExporting: boolean;
+  exportCancelled?: boolean;
   exportProgress?: TestSheetExportProgress;
   isDiffing: boolean;
   isImporting: boolean;

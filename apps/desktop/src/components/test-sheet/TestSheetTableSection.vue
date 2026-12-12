@@ -334,6 +334,9 @@ function getCellInlineCss(visRow: number, colIndex: number) {
 }
 
 function formatCellDisplay(value: CellValue, colIndex?: number): string {
+  if (session.value?.showCodeCommentLabels === false) {
+    return formatCodeCellDisplay(value, undefined);
+  }
   const codeMap = colIndex !== undefined ? columnCodeMaps.value.get(colIndex) : undefined;
   return formatCodeCellDisplay(value, codeMap);
 }
@@ -1019,8 +1022,10 @@ function startResizeHeight(startEvent: PointerEvent) {
 </script>
 
 <template>
-  <section :id="`test-sheet-section-${section.id}`" class="rounded-md border bg-card shadow-xs overflow-hidden">
-    <div class="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/40 px-3 py-1.5 text-xs">
+  <section :id="`test-sheet-section-${section.id}`" class="rounded-lg border border-slate-300/90 bg-background shadow-[0_3px_10px_rgba(15,23,42,0.08)] dark:border-slate-700/85 dark:shadow-[0_3px_12px_rgba(0,0,0,0.45)] overflow-hidden">
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/80 bg-slate-100/95 px-3 py-2 text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_1px_2px_rgba(15,23,42,0.05)] dark:border-slate-700 dark:bg-slate-800/85 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_1px_2px_rgba(0,0,0,0.25)]"
+    >
       <div class="flex min-w-0 items-center gap-2">
         <button
           type="button"
@@ -1079,7 +1084,7 @@ function startResizeHeight(startEvent: PointerEvent) {
             <Button variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px]" :class="hasUserHiddenColumns ? 'bg-blue-100/90 text-blue-700 hover:bg-blue-200/80 dark:bg-blue-900/45 dark:text-blue-200' : ''" :title="t('testSheet.columnsTooltip')">
               <Columns3 class="h-3 w-3" />
               <span>{{ t("testSheet.columnsButton") }}</span>
-              <span class="rounded bg-muted px-1 text-[10px] tabular-nums" :class="hasUserHiddenColumns ? 'bg-blue-600 text-white dark:bg-blue-400 dark:text-slate-950' : 'text-muted-foreground'"> {{ visibleColumns.length }}/{{ selectableColumns.length }} </span>
+              <span class="rounded px-1 text-[10px] tabular-nums" :class="hasUserHiddenColumns ? 'bg-blue-600 text-white dark:bg-blue-400 dark:text-slate-950' : 'bg-muted text-muted-foreground'"> {{ visibleColumns.length }}/{{ selectableColumns.length }} </span>
             </Button>
           </PopoverTrigger>
           <PopoverContent class="w-72 p-2.5 space-y-2" align="end">
