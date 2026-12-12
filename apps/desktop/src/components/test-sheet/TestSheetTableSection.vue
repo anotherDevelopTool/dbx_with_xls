@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronLeft, ChevronRight, Code2, Columns3, Eraser, KeyRound, Loader2, Lock, Plus, RotateCcw, Search, Trash2, Undo2 } from "@lucide/vue";
+import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronLeft, ChevronRight, Code2, Columns2, Columns3, Eraser, KeyRound, Loader2, Lock, Plus, RotateCcw, Search, Trash2, Undo2 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -108,6 +108,63 @@ function confirmCustomDateDialog() {
     });
   }
   dateDialogOpen.value = false;
+}
+
+const isVerticalSplit = ref(false);
+const splitRatio = ref(0.45);
+const activePane = ref<"left" | "right">("left");
+const activePanes = computed(() => (isVerticalSplit.value ? (["left", "right"] as const) : (["left"] as const)));
+const splitContainerRef = ref<HTMLElement | null>(null);
+const paneRefs: Record<"left" | "right", HTMLElement | null> = { left: null, right: null };
+let isSyncingPaneScroll = false;
+
+function setPaneRef(pane: "left" | "right", el: unknown) {
+  paneRefs[pane] = el instanceof HTMLElement ? el : null;
+  containerRef.value = paneRefs[activePane.value] ?? paneRefs.left;
+}
+
+function handlePaneScroll(pane: "left" | "right") {
+  if (!isVerticalSplit.value || isSyncingPaneScroll) return;
+  const src = paneRefs[pane];
+  const other = paneRefs[pane === "left" ? "right" : "left"];
+  if (!src || !other || other.scrollTop === src.scrollTop) return;
+  isSyncingPaneScroll = true;
+  other.scrollTop = src.scrollTop;
+  requestAnimationFrame(() => {
+    isSyncingPaneScroll = false;
+  });
+}
+
+function toggleVerticalSplit() {
+  isVerticalSplit.value = !isVerticalSplit.value;
+  if (!isVerticalSplit.value) {
+    activePane.value = "left";
+    containerRef.value = paneRefs.left;
+  } else {
+    void nextTick(() => {
+      if (paneRefs.left && paneRefs.right) {
+        paneRefs.right.scrollTop = paneRefs.left.scrollTop;
+      }
+    });
+  }
+}
+
+function startResizeSplit(startEvent: PointerEvent) {
+  startEvent.preventDefault();
+  const container = splitContainerRef.value;
+  if (!container) return;
+  const rect = container.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const onMove = (moveEvent: PointerEvent) => {
+    const next = (moveEvent.clientX - rect.left) / rect.width;
+    splitRatio.value = Math.max(0.2, Math.min(0.8, next));
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
 }
 
 const counts = computed(() => sectionChangeCounts(props.section));
@@ -1079,6 +1136,19 @@ function startResizeHeight(startEvent: PointerEvent) {
         </div>
       </div>
       <div class="flex items-center gap-1">
+        <Button
+          v-if="visibleColumns.length > 1"
+          variant="ghost"
+          size="sm"
+          class="h-6 gap-1 px-2 text-[11px]"
+          :class="isVerticalSplit ? 'bg-blue-100/90 text-blue-700 hover:bg-blue-200/80 dark:bg-blue-900/45 dark:text-blue-200' : ''"
+          :title="isVerticalSplit ? t('testSheet.unsplitColumnsTooltip') : t('testSheet.splitColumnsTooltip')"
+          :aria-pressed="isVerticalSplit"
+          @click="toggleVerticalSplit"
+        >
+          <Columns2 class="h-3 w-3" />
+          <span>{{ t("testSheet.splitColumnsButton") }}</span>
+        </Button>
         <Popover v-if="selectableColumns.length > 0" v-model:open="columnsPopoverOpen">
           <PopoverTrigger as-child>
             <Button variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px]" :class="hasUserHiddenColumns ? 'bg-blue-100/90 text-blue-700 hover:bg-blue-200/80 dark:bg-blue-900/45 dark:text-blue-200' : ''" :title="t('testSheet.columnsTooltip')">
@@ -1172,196 +1242,239 @@ function startResizeHeight(startEvent: PointerEvent) {
         {{ t("testSheet.noTabularColumns") }}
       </div>
       <div v-else>
-        <div ref="containerRef" tabindex="0" class="relative overflow-auto outline-none select-none" :style="{ height: `${section.heightPx}px` }" @keydown="handleTableKeydown" @paste="handleTablePaste">
-          <table class="w-max min-w-full border-collapse text-xs">
-            <thead class="sticky top-0 z-20 shadow-[inset_0_-1px_0_var(--border)]">
-              <tr>
-                <th
-                  class="sticky left-0 z-30 w-12 min-w-12 border-r bg-[rgb(239,239,239)] dark:bg-[rgb(32,32,34)] px-2 py-1.5 text-center font-mono text-[11px] font-medium text-muted-foreground cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800"
-                  :title="t('testSheet.selectAllCells')"
-                  @click="selectAllCells"
-                >
-                  #
-                </th>
-                <th v-for="(col, visCol) in visibleColumns" :key="col.index" class="relative min-w-[120px] max-w-[320px] border-r p-0 align-top text-left font-medium text-foreground" :style="getColumnWidthStyle(col.index)">
-                  <DataGridColumnHeader
-                    class="w-full !border-r-0 cursor-pointer"
-                    :name="col.name"
-                    :actual-column-index="col.index"
-                    :visible-column-index="visCol"
-                    :selected="Boolean(normalizedSelection && visCol >= normalizedSelection.minCol && visCol <= normalizedSelection.maxCol)"
-                    :dark="isDark"
-                    :tooltip-disabled="!showColumnHeaderTooltips"
-                    :column-type="col.headerType"
-                    :column-comment="col.headerComment"
-                    :show-type-line="reserveTypeLine"
-                    :show-comment-line="reserveCommentLine"
-                    :tooltip-column-type="col.tooltipType"
-                    :tooltip-column-comment="col.comment"
-                    :tooltip-column-source="col.sourceText"
-                    :column-nullability="col.nullability"
-                    :type-class="col.typeClass"
-                    :copy-column-name-label="columnHeaderLabels.copyColumnName"
-                    :copy-column-comment-label="columnHeaderLabels.copyColumnComment"
-                    :column-name-label="columnHeaderLabels.columnName"
-                    :column-source-label="columnHeaderLabels.columnSource"
-                    :column-type-label="columnHeaderLabels.columnType"
-                    :column-comment-label="columnHeaderLabels.columnComment"
-                    :nullable-label="columnHeaderLabels.nullable"
-                    :yes-label="columnHeaderLabels.yes"
-                    :no-label="columnHeaderLabels.no"
-                    :column-index-label="columnHeaderLabels.columnIndex"
-                    :column-primary-index-label="columnHeaderLabels.primaryIndex"
-                    :column-unique-index-label="columnHeaderLabels.uniqueIndex"
-                    :column-regular-index-label="columnHeaderLabels.regularIndex"
-                    :column-index-kind="showIndexIndicatorsInHeader ? col.indexKind : undefined"
-                    @click="selectEntireColumn($event, visCol)"
-                    @contextmenu="openColumnContextMenu($event, col.index, visCol)"
-                    @resize-start="startResizeColumn($event, col.index, ($event.target as HTMLElement | null)?.closest('th') ?? null)"
-                    @auto-fit="autoFitSectionColumn(col.index, col.name, col.headerType, col.headerComment)"
-                    @copy-name="copyHeaderText(col.name)"
-                    @copy-comment="copyHeaderText(col.comment)"
-                  >
-                    <template #actions>
-                      <LightDropdownMenu
-                        :items="sortMenuItemsForColumn(col.name, col.index)"
-                        :open="openSortMenuCol === col.index"
-                        :selected-value="selectedSortValueForColumn(col.name, col.index)"
-                        check-position="none"
-                        align="end"
-                        content-class="w-max min-w-28 p-0.5"
-                        item-class="gap-1 rounded-none px-1.5 py-0.5 text-xs"
-                        item-icon-class="h-3 w-3"
-                        :match-trigger-width="false"
-                        @update:open="(value: boolean) => (openSortMenuCol = value ? col.index : null)"
-                        @select="(value: string) => handleSelectSort(value, col.name, col.index, col.tooltipType || col.headerType)"
+        <div ref="splitContainerRef" class="flex min-w-0 overflow-hidden" :style="{ height: `${section.heightPx}px` }">
+          <template v-for="(pane, paneIdx) in activePanes" :key="pane">
+            <div
+              :ref="(el) => setPaneRef(pane, el)"
+              tabindex="0"
+              class="relative h-full min-w-0 overflow-auto outline-none select-none"
+              :class="isVerticalSplit && pane === 'left' ? 'shrink-0' : 'flex-1'"
+              :style="isVerticalSplit && pane === 'left' ? { width: `${splitRatio * 100}%` } : undefined"
+              @pointerdown="
+                activePane = pane;
+                containerRef = paneRefs[pane];
+              "
+              @scroll="handlePaneScroll(pane)"
+              @keydown="handleTableKeydown"
+              @paste="handleTablePaste"
+            >
+              <table class="w-max min-w-full border-collapse text-xs">
+                <thead class="sticky top-0 z-20 shadow-[inset_0_-1px_0_var(--border)]">
+                  <tr>
+                    <th
+                      v-if="pane === 'left'"
+                      class="sticky left-0 z-30 w-12 min-w-12 border-r bg-[rgb(239,239,239)] dark:bg-[rgb(32,32,34)] px-2 py-1.5 text-center font-mono text-[11px] font-medium text-muted-foreground cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800"
+                      :title="t('testSheet.selectAllCells')"
+                      @click="selectAllCells"
+                    >
+                      #
+                    </th>
+                    <th v-for="(col, visCol) in visibleColumns" :key="col.index" class="relative min-w-[120px] max-w-[320px] border-r p-0 align-top text-left font-medium text-foreground" :style="getColumnWidthStyle(col.index)">
+                      <DataGridColumnHeader
+                        class="w-full !border-r-0 cursor-pointer"
+                        :name="col.name"
+                        :actual-column-index="col.index"
+                        :visible-column-index="visCol"
+                        :selected="Boolean(normalizedSelection && visCol >= normalizedSelection.minCol && visCol <= normalizedSelection.maxCol)"
+                        :dark="isDark"
+                        :tooltip-disabled="!showColumnHeaderTooltips"
+                        :column-type="col.headerType"
+                        :column-comment="col.headerComment"
+                        :show-type-line="reserveTypeLine"
+                        :show-comment-line="reserveCommentLine"
+                        :tooltip-column-type="col.tooltipType"
+                        :tooltip-column-comment="col.comment"
+                        :tooltip-column-source="col.sourceText"
+                        :column-nullability="col.nullability"
+                        :type-class="col.typeClass"
+                        :copy-column-name-label="columnHeaderLabels.copyColumnName"
+                        :copy-column-comment-label="columnHeaderLabels.copyColumnComment"
+                        :column-name-label="columnHeaderLabels.columnName"
+                        :column-source-label="columnHeaderLabels.columnSource"
+                        :column-type-label="columnHeaderLabels.columnType"
+                        :column-comment-label="columnHeaderLabels.columnComment"
+                        :nullable-label="columnHeaderLabels.nullable"
+                        :yes-label="columnHeaderLabels.yes"
+                        :no-label="columnHeaderLabels.no"
+                        :column-index-label="columnHeaderLabels.columnIndex"
+                        :column-primary-index-label="columnHeaderLabels.primaryIndex"
+                        :column-unique-index-label="columnHeaderLabels.uniqueIndex"
+                        :column-regular-index-label="columnHeaderLabels.regularIndex"
+                        :column-index-kind="showIndexIndicatorsInHeader ? col.indexKind : undefined"
+                        @click="selectEntireColumn($event, visCol)"
+                        @contextmenu="openColumnContextMenu($event, col.index, visCol)"
+                        @resize-start="startResizeColumn($event, col.index, ($event.target as HTMLElement | null)?.closest('th') ?? null)"
+                        @auto-fit="autoFitSectionColumn(col.index, col.name, col.headerType, col.headerComment)"
+                        @copy-name="copyHeaderText(col.name)"
+                        @copy-comment="copyHeaderText(col.comment)"
                       >
-                        <template #trigger="{ open, toggle }">
-                          <button
-                            type="button"
-                            class="flex h-4 w-4 shrink-0 items-center justify-center rounded"
-                            :class="isColumnSorted(col.name, col.index) ? 'bg-primary text-primary-foreground opacity-100 shadow-sm hover:bg-primary/90' : 'text-muted-foreground opacity-80 hover:bg-accent hover:text-foreground'"
-                            :title="t('grid.sortOptions')"
-                            :aria-label="t('grid.sortOptions')"
-                            aria-haspopup="menu"
-                            :aria-expanded="open"
-                            @pointerdown.stop
-                            @mousedown.stop
-                            @click.stop="$event.shiftKey ? handleToggleSort(col.name, col.index, col.tooltipType || col.headerType) : toggle()"
-                            @contextmenu.prevent.stop="toggle"
+                        <template #actions>
+                          <LightDropdownMenu
+                            :items="sortMenuItemsForColumn(col.name, col.index)"
+                            :open="openSortMenuCol === col.index"
+                            :selected-value="selectedSortValueForColumn(col.name, col.index)"
+                            check-position="none"
+                            align="end"
+                            content-class="w-max min-w-28 p-0.5"
+                            item-class="gap-1 rounded-none px-1.5 py-0.5 text-xs"
+                            item-icon-class="h-3 w-3"
+                            :match-trigger-width="false"
+                            @update:open="(value: boolean) => (openSortMenuCol = value ? col.index : null)"
+                            @select="(value: string) => handleSelectSort(value, col.name, col.index, col.tooltipType || col.headerType)"
                           >
-                            <ArrowUp v-if="isColumnSorted(col.name, col.index) && section.sortDirection === 'asc'" class="h-3 w-3 shrink-0" />
-                            <ArrowDown v-else-if="isColumnSorted(col.name, col.index) && section.sortDirection === 'desc'" class="h-3 w-3 shrink-0" />
-                            <ArrowUpDown v-else class="h-3 w-3 shrink-0" />
-                          </button>
+                            <template #trigger="{ open, toggle }">
+                              <button
+                                type="button"
+                                class="flex h-4 w-4 shrink-0 items-center justify-center rounded"
+                                :class="isColumnSorted(col.name, col.index) ? 'bg-primary text-primary-foreground opacity-100 shadow-sm hover:bg-primary/90' : 'text-muted-foreground opacity-80 hover:bg-accent hover:text-foreground'"
+                                :title="t('grid.sortOptions')"
+                                :aria-label="t('grid.sortOptions')"
+                                aria-haspopup="menu"
+                                :aria-expanded="open"
+                                @pointerdown.stop
+                                @mousedown.stop
+                                @click.stop="$event.shiftKey ? handleToggleSort(col.name, col.index, col.tooltipType || col.headerType) : toggle()"
+                                @contextmenu.prevent.stop="toggle"
+                              >
+                                <ArrowUp v-if="isColumnSorted(col.name, col.index) && section.sortDirection === 'asc'" class="h-3 w-3 shrink-0" />
+                                <ArrowDown v-else-if="isColumnSorted(col.name, col.index) && section.sortDirection === 'desc'" class="h-3 w-3 shrink-0" />
+                                <ArrowUpDown v-else class="h-3 w-3 shrink-0" />
+                              </button>
+                            </template>
+                          </LightDropdownMenu>
                         </template>
-                      </LightDropdownMenu>
-                    </template>
-                  </DataGridColumnHeader>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(rowIndex, visRow) in displayedWorkingRowOrder" :key="`row-${rowIndex}`" class="border-b transition-colors hover:bg-muted/20" :class="deletedSet.has(rowIndex) ? 'bg-red-500/10 text-red-700/80 dark:text-red-300/80 line-through' : ''">
-                <td
-                  class="sticky left-0 z-10 border-r bg-background/95 px-2 py-1 text-center font-mono text-[11px] text-muted-foreground cursor-pointer hover:bg-muted"
-                  :class="[deletedSet.has(rowIndex) ? 'bg-red-500/15 text-red-700 dark:text-red-300 font-semibold' : '', normalizedSelection && visRow >= normalizedSelection.minRow && visRow <= normalizedSelection.maxRow ? 'bg-primary/10 text-foreground font-medium' : '']"
-                  @pointerdown="handleRowHeaderPointerDown($event, visRow)"
-                  @pointerenter="handleRowHeaderPointerEnter(visRow)"
-                  @contextmenu="openCellContextMenu($event, visRow, 0)"
-                >
-                  <span v-if="deletedSet.has(rowIndex)">-</span>
-                  <span v-else>{{ visRow + 1 }}</span>
-                </td>
-                <td
-                  v-for="(col, visCol) in visibleColumns"
-                  :key="col.index"
-                  class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell"
-                  :class="[
-                    isFocusCell(visRow, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(visRow, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '',
-                    isCellInVisualRange(normalizedFillPreview, visRow, visCol) ? 'outline-1 outline-dashed outline-primary/70' : '',
-                    isCellDirty(rowIndex, col.index) && !readSectionVisualCellStyle(section, visRow, col.index)?.backgroundColor ? 'bg-amber-500/15 dark:bg-amber-500/20' : '',
-                    existingCellValue(rowIndex, col.index) === null ? 'text-muted-foreground/60 italic' : 'text-foreground',
-                  ]"
-                  :style="[getColumnWidthStyle(col.index), getCellInlineCss(visRow, col.index)]"
-                  :title="isCellDirty(rowIndex, col.index) ? `${t('testSheet.baselineValue')}: ${formatCellDisplay(section.baselineRows[rowIndex]?.[col.index] ?? null, col.index)}` : formatCellDisplay(existingCellValue(rowIndex, col.index), col.index)"
-                  @pointerdown="handleCellPointerDown($event, visRow, visCol)"
-                  @pointerenter="handleCellPointerEnter(visRow, visCol)"
-                  @dblclick="startInlineEdit(visRow, visCol)"
-                  @contextmenu="openCellContextMenu($event, visRow, visCol)"
-                >
-                  <span v-if="isCellDirty(rowIndex, col.index)" class="pointer-events-none absolute top-0 right-0 h-0 w-0 border-t-[6px] border-l-[6px] border-t-amber-500 border-l-transparent" />
-                  <input v-if="isCellEditing(visRow, col.index)" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
-                  <span v-else>{{ formatCellDisplay(existingCellValue(rowIndex, col.index), col.index) }}</span>
-                  <div v-if="isFillHandleCell(visRow, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
-                </td>
-              </tr>
+                      </DataGridColumnHeader>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(rowIndex, visRow) in displayedWorkingRowOrder" :key="`row-${rowIndex}`" class="border-b transition-colors hover:bg-muted/20" :class="deletedSet.has(rowIndex) ? 'bg-red-500/10 text-red-700/80 dark:text-red-300/80 line-through' : ''">
+                    <td
+                      v-if="pane === 'left'"
+                      class="sticky left-0 z-10 border-r bg-background/95 px-2 py-1 text-center font-mono text-[11px] text-muted-foreground cursor-pointer hover:bg-muted"
+                      :class="[deletedSet.has(rowIndex) ? 'bg-red-500/15 text-red-700 dark:text-red-300 font-semibold' : '', normalizedSelection && visRow >= normalizedSelection.minRow && visRow <= normalizedSelection.maxRow ? 'bg-primary/10 text-foreground font-medium' : '']"
+                      @pointerdown="handleRowHeaderPointerDown($event, visRow)"
+                      @pointerenter="handleRowHeaderPointerEnter(visRow)"
+                      @contextmenu="openCellContextMenu($event, visRow, 0)"
+                    >
+                      <span v-if="deletedSet.has(rowIndex)">-</span>
+                      <span v-else>{{ visRow + 1 }}</span>
+                    </td>
+                    <td
+                      v-for="(col, visCol) in visibleColumns"
+                      :key="col.index"
+                      class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell"
+                      :class="[
+                        isFocusCell(visRow, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(visRow, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '',
+                        isCellInVisualRange(normalizedFillPreview, visRow, visCol) ? 'outline-1 outline-dashed outline-primary/70' : '',
+                        isCellDirty(rowIndex, col.index) && !readSectionVisualCellStyle(section, visRow, col.index)?.backgroundColor ? 'bg-amber-500/15 dark:bg-amber-500/20' : '',
+                        existingCellValue(rowIndex, col.index) === null ? 'text-muted-foreground/60 italic' : 'text-foreground',
+                      ]"
+                      :style="[getColumnWidthStyle(col.index), getCellInlineCss(visRow, col.index)]"
+                      :title="isCellDirty(rowIndex, col.index) ? `${t('testSheet.baselineValue')}: ${formatCellDisplay(section.baselineRows[rowIndex]?.[col.index] ?? null, col.index)}` : formatCellDisplay(existingCellValue(rowIndex, col.index), col.index)"
+                      @pointerdown="handleCellPointerDown($event, visRow, visCol)"
+                      @pointerenter="handleCellPointerEnter(visRow, visCol)"
+                      @dblclick="startInlineEdit(visRow, visCol)"
+                      @contextmenu="openCellContextMenu($event, visRow, visCol)"
+                    >
+                      <span v-if="isCellDirty(rowIndex, col.index)" class="pointer-events-none absolute top-0 right-0 h-0 w-0 border-t-[6px] border-l-[6px] border-t-amber-500 border-l-transparent" />
+                      <input v-if="isCellEditing(visRow, col.index) && activePane === pane" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
+                      <span v-else>{{ formatCellDisplay(existingCellValue(rowIndex, col.index), col.index) }}</span>
+                      <div v-if="isFillHandleCell(visRow, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
+                    </td>
+                  </tr>
 
-              <tr v-for="(newRow, newIdx) in section.newRows" :key="`new-${newIdx}`" class="border-b bg-emerald-500/10 hover:bg-emerald-500/15">
-                <td
-                  class="sticky left-0 z-10 border-r bg-emerald-500/15 px-1.5 py-1 text-center font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer"
-                  :class="normalizedSelection && section.workingRows.length + newIdx >= normalizedSelection.minRow && section.workingRows.length + newIdx <= normalizedSelection.maxRow ? 'ring-1 ring-inset ring-primary/50' : ''"
-                  @pointerdown="handleRowHeaderPointerDown($event, section.workingRows.length + newIdx)"
-                  @pointerenter="handleRowHeaderPointerEnter(section.workingRows.length + newIdx)"
-                  @contextmenu="openCellContextMenu($event, section.workingRows.length + newIdx, 0)"
-                >
-                  <div class="flex items-center justify-center gap-1">
-                    <span>+</span>
-                    <button type="button" class="rounded p-0.5 hover:bg-emerald-500/20" :title="t('testSheet.contextRemoveDraftRow')" @pointerdown.stop @click.stop="testSheetStore.removeNewRow(sessionId, section.id, newIdx)">
-                      <Undo2 class="h-2.5 w-2.5" />
-                    </button>
-                  </div>
-                </td>
-                <td
-                  v-for="(col, visCol) in visibleColumns"
-                  :key="col.index"
-                  class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell"
-                  :class="[
-                    isFocusCell(section.workingRows.length + newIdx, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(section.workingRows.length + newIdx, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '',
-                    isCellInVisualRange(normalizedFillPreview, section.workingRows.length + newIdx, visCol) ? 'outline-1 outline-dashed outline-primary/70' : '',
-                    (newRow[col.index] ?? null) === null ? 'text-muted-foreground/60 italic' : 'text-foreground',
-                  ]"
-                  :style="[getColumnWidthStyle(col.index), getCellInlineCss(section.workingRows.length + newIdx, col.index)]"
-                  @pointerdown="handleCellPointerDown($event, section.workingRows.length + newIdx, visCol)"
-                  @pointerenter="handleCellPointerEnter(section.workingRows.length + newIdx, visCol)"
-                  @dblclick="startInlineEdit(section.workingRows.length + newIdx, visCol)"
-                  @contextmenu="openCellContextMenu($event, section.workingRows.length + newIdx, visCol)"
-                >
-                  <input v-if="isCellEditing(section.workingRows.length + newIdx, col.index)" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
-                  <span v-else>{{ formatCellDisplay(newRow[col.index] ?? null, col.index) }}</span>
-                  <div v-if="isFillHandleCell(section.workingRows.length + newIdx, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
-                </td>
-              </tr>
+                  <tr v-for="(newRow, newIdx) in section.newRows" :key="`new-${newIdx}`" class="border-b bg-emerald-500/10 hover:bg-emerald-500/15">
+                    <td
+                      v-if="pane === 'left'"
+                      class="sticky left-0 z-10 border-r bg-emerald-500/15 px-1.5 py-1 text-center font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                      :class="normalizedSelection && section.workingRows.length + newIdx >= normalizedSelection.minRow && section.workingRows.length + newIdx <= normalizedSelection.maxRow ? 'ring-1 ring-inset ring-primary/50' : ''"
+                      @pointerdown="handleRowHeaderPointerDown($event, section.workingRows.length + newIdx)"
+                      @pointerenter="handleRowHeaderPointerEnter(section.workingRows.length + newIdx)"
+                      @contextmenu="openCellContextMenu($event, section.workingRows.length + newIdx, 0)"
+                    >
+                      <div class="flex items-center justify-center gap-1">
+                        <span>+</span>
+                        <button type="button" class="rounded p-0.5 hover:bg-emerald-500/20" :title="t('testSheet.contextRemoveDraftRow')" @pointerdown.stop @click.stop="testSheetStore.removeNewRow(sessionId, section.id, newIdx)">
+                          <Undo2 class="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    </td>
+                    <td
+                      v-for="(col, visCol) in visibleColumns"
+                      :key="col.index"
+                      class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell"
+                      :class="[
+                        isFocusCell(section.workingRows.length + newIdx, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(section.workingRows.length + newIdx, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '',
+                        isCellInVisualRange(normalizedFillPreview, section.workingRows.length + newIdx, visCol) ? 'outline-1 outline-dashed outline-primary/70' : '',
+                        (newRow[col.index] ?? null) === null ? 'text-muted-foreground/60 italic' : 'text-foreground',
+                      ]"
+                      :style="[getColumnWidthStyle(col.index), getCellInlineCss(section.workingRows.length + newIdx, col.index)]"
+                      @pointerdown="handleCellPointerDown($event, section.workingRows.length + newIdx, visCol)"
+                      @pointerenter="handleCellPointerEnter(section.workingRows.length + newIdx, visCol)"
+                      @dblclick="startInlineEdit(section.workingRows.length + newIdx, visCol)"
+                      @contextmenu="openCellContextMenu($event, section.workingRows.length + newIdx, visCol)"
+                    >
+                      <input
+                        v-if="isCellEditing(section.workingRows.length + newIdx, col.index) && activePane === pane"
+                        ref="editorInputRef"
+                        v-model="editText"
+                        type="text"
+                        class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs"
+                        @blur="commitInlineEdit"
+                      />
+                      <span v-else>{{ formatCellDisplay(newRow[col.index] ?? null, col.index) }}</span>
+                      <div v-if="isFillHandleCell(section.workingRows.length + newIdx, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
+                    </td>
+                  </tr>
 
-              <tr v-if="hasTrailingBlankRow" key="trailing-blank" class="border-b bg-muted/10 hover:bg-muted/25">
-                <td
-                  class="sticky left-0 z-10 border-r bg-muted/30 px-2 py-1 text-center font-mono text-[11px] italic text-muted-foreground cursor-pointer hover:bg-muted"
-                  :class="normalizedSelection && blankRowVisIndex >= normalizedSelection.minRow && blankRowVisIndex <= normalizedSelection.maxRow ? 'bg-primary/10 text-primary font-semibold' : ''"
-                  :title="t('testSheet.trailingBlankRowHint')"
-                  @pointerdown="handleRowHeaderPointerDown($event, blankRowVisIndex)"
-                  @pointerenter="handleRowHeaderPointerEnter(blankRowVisIndex)"
-                  @contextmenu="openCellContextMenu($event, blankRowVisIndex, 0)"
-                >
-                  *
-                </td>
-                <td
-                  v-for="(col, visCol) in visibleColumns"
-                  :key="col.index"
-                  class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell text-foreground"
-                  :class="[isFocusCell(blankRowVisIndex, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(blankRowVisIndex, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '']"
-                  :style="getColumnWidthStyle(col.index)"
-                  :title="t('testSheet.trailingBlankRowHint')"
-                  @pointerdown="handleCellPointerDown($event, blankRowVisIndex, visCol)"
-                  @pointerenter="handleCellPointerEnter(blankRowVisIndex, visCol)"
-                  @dblclick="startInlineEdit(blankRowVisIndex, visCol)"
-                  @contextmenu="openCellContextMenu($event, blankRowVisIndex, visCol)"
-                >
-                  <input v-if="isCellEditing(blankRowVisIndex, col.index)" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
-                  <span v-else class="inline-block min-h-[1em]">&nbsp;</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+                  <tr v-if="hasTrailingBlankRow" key="trailing-blank" class="border-b bg-muted/10 hover:bg-muted/25">
+                    <td
+                      v-if="pane === 'left'"
+                      class="sticky left-0 z-10 border-r bg-muted/30 px-2 py-1 text-center font-mono text-[11px] italic text-muted-foreground cursor-pointer hover:bg-muted"
+                      :class="normalizedSelection && blankRowVisIndex >= normalizedSelection.minRow && blankRowVisIndex <= normalizedSelection.maxRow ? 'bg-primary/10 text-primary font-semibold' : ''"
+                      :title="t('testSheet.trailingBlankRowHint')"
+                      @pointerdown="handleRowHeaderPointerDown($event, blankRowVisIndex)"
+                      @pointerenter="handleRowHeaderPointerEnter(blankRowVisIndex)"
+                      @contextmenu="openCellContextMenu($event, blankRowVisIndex, 0)"
+                    >
+                      *
+                    </td>
+                    <td
+                      v-for="(col, visCol) in visibleColumns"
+                      :key="col.index"
+                      class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell text-foreground"
+                      :class="[isFocusCell(blankRowVisIndex, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(blankRowVisIndex, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '']"
+                      :style="getColumnWidthStyle(col.index)"
+                      :title="t('testSheet.trailingBlankRowHint')"
+                      @pointerdown="handleCellPointerDown($event, blankRowVisIndex, visCol)"
+                      @pointerenter="handleCellPointerEnter(blankRowVisIndex, visCol)"
+                      @dblclick="startInlineEdit(blankRowVisIndex, visCol)"
+                      @contextmenu="openCellContextMenu($event, blankRowVisIndex, visCol)"
+                    >
+                      <input
+                        v-if="isCellEditing(blankRowVisIndex, col.index) && activePane === pane"
+                        ref="editorInputRef"
+                        v-model="editText"
+                        type="text"
+                        class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs"
+                        @blur="commitInlineEdit"
+                      />
+                      <span v-else class="inline-block min-h-[1em]">&nbsp;</span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div
+              v-if="isVerticalSplit && paneIdx === 0"
+              class="relative z-30 flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-slate-300/85 hover:bg-blue-500/80 dark:bg-slate-700 dark:hover:bg-blue-500 transition-colors"
+              :title="t('testSheet.resizeSplitHint')"
+              @pointerdown="startResizeSplit"
+            >
+              <div class="h-6 w-0.5 rounded-full bg-slate-500/60 dark:bg-slate-400/60" />
+            </div>
+          </template>
         </div>
         <div class="h-1.5 cursor-row-resize bg-border/40 hover:bg-primary/40 transition-colors" :title="t('testSheet.resizeHeightHint')" @pointerdown="startResizeHeight" />
       </div>
