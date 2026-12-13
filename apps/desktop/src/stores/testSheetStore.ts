@@ -816,6 +816,47 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     return true;
   }
 
+  function applyTimelineTimestampEdits(sessionId: string, edits: Array<{ sectionId: string; rowIndex: number; colIndex: number; isDraft: boolean; value: CellValue }>): string[] {
+    const session = sessions.value[sessionId];
+    if (!session || edits.length === 0) return [];
+    const bySection = new Map<string, typeof edits>();
+    for (const edit of edits) {
+      if (!bySection.has(edit.sectionId)) bySection.set(edit.sectionId, []);
+      bySection.get(edit.sectionId)!.push(edit);
+    }
+    const touchedSectionIds: string[] = [];
+    for (const [sectionId, secEdits] of bySection.entries()) {
+      const section = session.sections.find((item) => item.id === sectionId);
+      if (!section || !section.editability.editable) continue;
+      pushUndoSnapshot(section);
+      let mutated = false;
+      for (const item of secEdits) {
+        if (item.isDraft) {
+          const draftRow = section.newRows[item.rowIndex];
+          if (!draftRow) continue;
+          if (!cellsEqual(draftRow[item.colIndex] ?? null, item.value)) {
+            draftRow[item.colIndex] = item.value;
+            mutated = true;
+          }
+        } else {
+          const baseRow = section.workingRows[item.rowIndex];
+          if (!baseRow) continue;
+          const current = section.dirtyRows[item.rowIndex] && Object.prototype.hasOwnProperty.call(section.dirtyRows[item.rowIndex], item.colIndex) ? section.dirtyRows[item.rowIndex][item.colIndex] : (baseRow[item.colIndex] ?? null);
+          if (!cellsEqual(current ?? null, item.value)) {
+            applyCellValueMutation(section, item.rowIndex, item.colIndex, item.value);
+            mutated = true;
+          }
+        }
+      }
+      if (mutated) {
+        touchedSectionIds.push(sectionId);
+      } else {
+        sectionHistory.value[sectionId]?.past.pop();
+      }
+    }
+    return touchedSectionIds;
+  }
+
   function setCellValue(sessionId: string, sectionId: string, rowIndex: number, colIndex: number, value: CellValue, options?: { recordHistory?: boolean }) {
     const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
     if (!section || !section.editability.editable) return;
@@ -2038,6 +2079,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     setSectionCustomKeyColumns,
     sortSectionColumn,
     setCellValue,
+    applyTimelineTimestampEdits,
     addNewRow,
     updateNewRowCell,
     removeNewRow,

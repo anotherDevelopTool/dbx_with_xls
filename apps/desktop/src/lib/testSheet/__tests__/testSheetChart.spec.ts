@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildAdaptiveTimeScale, buildTestSheetTimelineModel, formatDurationCompact, formatElapsedDhms } from "@/lib/testSheet/testSheetChart";
+import { buildAdaptiveTimeScale, buildTestSheetTimelineModel, formatDurationCompact, formatElapsedDhms, formatTimestampForCell, snapTimestampMs } from "@/lib/testSheet/testSheetChart";
 import type { TestSheetSection } from "@/types/testSheet";
 
 function makeSection(partial: Partial<TestSheetSection> & Pick<TestSheetSection, "id" | "title" | "columns">): TestSheetSection {
@@ -114,15 +114,15 @@ describe("testSheetChart timeline", () => {
       workingRows: [
         ["ord-old", "2024-01-10 08:00:00", "2026-12-12 09:00:00"],
         ["ord-new-1", "2026-12-12 09:05:00", "2026-12-12 09:20:00"],
-        ["ord-new-2", "2026-12-12 09:10:00", "2026-12-12 09:40:00"],
+        ["ord-new-2", "2026-12-14 09:10:00", "2026-12-14 09:40:00"],
       ],
     });
     const yearTimeline = buildTestSheetTimelineModel([secCrossYear]);
     const yearScale = buildAdaptiveTimeScale(yearTimeline.allEvents);
-    expect(yearScale.gaps.length).toBeGreaterThanOrEqual(1);
-    // Dense 2026-12-12 cluster should still occupy significant width instead of being squashed to <1%
-    const clusterStart = yearScale.mapTsToRatio(Date.parse("2026-12-12T09:00:00"));
-    const clusterEnd = yearScale.mapTsToRatio(Date.parse("2026-12-12T09:40:00"));
+    // Only the >5 day gap (2024 -> 2026-12-12) should be compressed; the 2-day gap (12-12 -> 12-14) stays uncompressed
+    expect(yearScale.gaps).toHaveLength(1);
+    const clusterStart = yearScale.mapTsToRatio(Date.parse("2026-12-12T00:00:00"));
+    const clusterEnd = yearScale.mapTsToRatio(Date.parse("2026-12-14T23:59:59"));
     expect(clusterEnd - clusterStart).toBeGreaterThan(0.35);
     expect(formatElapsedDhms((2 * 86400 + 3 * 3600 + 4 * 60 + 5) * 1000)).toBe("2天：3小时：4分：5秒");
   });
@@ -141,5 +141,22 @@ describe("testSheetChart timeline", () => {
     const track = timeline.groups[0]!.tracks[0]!;
     expect(track.statusLabel).toBe("2：受け付ける");
     expect(track.lastEventId).toBe(track.events[1]!.id);
+  });
+
+  it("inverts adaptive scale ratios to timestamps and formats snapped cell values", () => {
+    const sec = makeSection({
+      id: "s-drag",
+      title: "orders",
+      columns: ["ORDER_ID", "CREATED_TIME", "UPDATED_TIME"],
+      columnTypes: ["varchar", "datetime", "datetime"],
+      workingRows: [["ord-1", "2026-12-13 09:00:00", "2026-12-13 10:00:00"]],
+    });
+    const timeline = buildTestSheetTimelineModel([sec]);
+    const scale = buildAdaptiveTimeScale(timeline.allEvents);
+    const midTs = scale.mapRatioToTs(0.5);
+    expect(Math.abs(midTs - Date.parse("2026-12-13T09:30:00"))).toBeLessThan(1000);
+    expect(snapTimestampMs(Date.parse("2026-12-13T09:30:22"), 3_600_000, false)).toBe(Date.parse("2026-12-13T09:30:00"));
+    expect(formatTimestampForCell(Date.parse("2026-12-13T09:30:00"), "2026-12-13 09:00:00")).toBe("2026-12-13 09:30:00");
+    expect(formatTimestampForCell(Date.parse("2026-12-13T09:30:00"), "2026-12-13")).toBe("2026-12-13");
   });
 });

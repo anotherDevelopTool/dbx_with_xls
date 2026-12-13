@@ -249,217 +249,257 @@ async function handleReadFromExcelCom() {
     </div>
 
     <template v-else>
-      <div class="mx-3 mt-2.5 shrink-0 rounded-lg border border-slate-300/90 bg-background px-3.5 py-2 space-y-2 shadow-[0_2px_8px_rgba(15,23,42,0.08)] dark:border-slate-700/80 dark:shadow-[0_2px_10px_rgba(0,0,0,0.45)]">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-2 text-xs">
-            <FileSpreadsheet class="h-4 w-4 text-blue-600 dark:text-blue-400" />
-            <span class="font-semibold text-foreground">{{ session.sourceTitle }}</span>
-            <span class="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
-              {{ session.database || "-" }}<template v-if="session.schema">.{{ session.schema }}</template>
-            </span>
-            <span class="text-[11px] text-muted-foreground">
-              {{ t("testSheet.exportedAt", { time: formatTimestamp(session.exportedAt) }) }}
-            </span>
-            <Button variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px]" @click="jumpToSourceTab">
-              <ArrowLeft class="h-3 w-3" />
-              {{ t("testSheet.backToSql") }}
-            </Button>
+      <div class="mx-3 mt-2 shrink-0 rounded-lg border border-slate-300/90 bg-background px-3 py-1.5 space-y-1.5 shadow-[0_2px_8px_rgba(15,23,42,0.08)] dark:border-slate-700/80 dark:shadow-[0_2px_10px_rgba(0,0,0,0.45)]">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <!-- Left: Context Info (top-left) + Result Quick-Jump Chips (bottom-left) -->
+          <div class="flex min-w-0 flex-1 flex-col justify-between gap-2 self-stretch">
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <FileSpreadsheet class="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              <span class="font-semibold text-foreground">{{ session.sourceTitle }}</span>
+              <span class="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                {{ session.database || "-" }}<template v-if="session.schema">.{{ session.schema }}</template>
+              </span>
+              <span class="text-[11px] text-muted-foreground">
+                {{ t("testSheet.exportedAt", { time: formatTimestamp(session.exportedAt) }) }}
+              </span>
+              <Button variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px]" @click="jumpToSourceTab">
+                <ArrowLeft class="h-3 w-3" />
+                {{ t("testSheet.backToSql") }}
+              </Button>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1">
+              <button v-for="sec in session.sections" :key="sec.id" type="button" class="inline-flex items-center gap-1 rounded border bg-background px-2 py-0.5 text-[11px] hover:bg-muted transition-colors" @click="scrollToSection(sec.id)">
+                <span class="font-mono text-muted-foreground">#{{ sec.statementIndex + 1 }}</span>
+                <span class="font-medium">{{ sec.title }}</span>
+                <span v-if="sectionChangeCounts(sec).total > 0" class="rounded bg-amber-500/20 px-1 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                  {{ sectionChangeCounts(sec).total }}
+                </span>
+              </button>
+            </div>
           </div>
 
-          <div class="flex flex-wrap items-center gap-1.5">
-            <div class="flex h-7 items-center rounded-md border border-blue-200/80 bg-blue-50/70 p-0.5 text-xs dark:border-blue-800/50 dark:bg-blue-950/35">
-              <button
-                type="button"
-                class="h-6 rounded px-2.5 font-medium transition-colors"
-                :class="session.viewMode === 'sheet' ? 'bg-blue-600 text-white shadow-xs dark:bg-blue-500' : 'text-blue-700 hover:bg-blue-100/70 dark:text-blue-200 dark:hover:bg-blue-900/40'"
-                @click="testSheetStore.setViewMode(session.id, 'sheet')"
-              >
-                {{ t("testSheet.sheetView") }}
-              </button>
-              <button
-                type="button"
-                class="h-6 rounded px-2.5 font-medium transition-colors"
-                :class="session.viewMode === 'diff' ? 'bg-blue-600 text-white shadow-xs dark:bg-blue-500' : 'text-blue-700 hover:bg-blue-100/70 dark:text-blue-200 dark:hover:bg-blue-900/40'"
-                @click="testSheetStore.setViewMode(session.id, 'diff')"
-              >
-                {{ t("testSheet.diffView") }}
-              </button>
+          <!-- Top-Right: Excel-Style Ribbon Toolbox -->
+          <div class="flex max-w-full shrink-0 flex-wrap items-stretch justify-end gap-1 overflow-visible py-0.5">
+            <!-- Group 1: View & Pagination -->
+            <div class="flex flex-col justify-between border-r border-slate-200/90 pr-2.5 dark:border-slate-800">
+              <div class="flex flex-col gap-1 py-0.5">
+                <div class="flex h-6 items-center rounded border border-blue-200/80 bg-blue-50/70 p-0.5 text-[11px] dark:border-blue-800/50 dark:bg-blue-950/35">
+                  <button
+                    type="button"
+                    class="h-5 rounded px-2 font-medium transition-colors"
+                    :class="session.viewMode === 'sheet' ? 'bg-blue-600 text-white shadow-xs dark:bg-blue-500' : 'text-blue-700 hover:bg-blue-100/70 dark:text-blue-200 dark:hover:bg-blue-900/40'"
+                    @click="testSheetStore.setViewMode(session.id, 'sheet')"
+                  >
+                    {{ t("testSheet.sheetView") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="h-5 rounded px-2 font-medium transition-colors"
+                    :class="session.viewMode === 'diff' ? 'bg-blue-600 text-white shadow-xs dark:bg-blue-500' : 'text-blue-700 hover:bg-blue-100/70 dark:text-blue-200 dark:hover:bg-blue-900/40'"
+                    @click="testSheetStore.setViewMode(session.id, 'diff')"
+                  >
+                    {{ t("testSheet.diffView") }}
+                  </button>
+                </div>
+                <div class="flex h-5 items-center justify-between gap-1 rounded border bg-background px-1.5 text-[10px]" :title="t('testSheet.pageSizeTooltip')">
+                  <span class="text-muted-foreground">{{ t("testSheet.pageSizeLabel") }}</span>
+                  <select v-model.number="selectedPageSize" class="bg-transparent font-medium text-foreground outline-none cursor-pointer tabular-nums" :disabled="session.isExporting" :aria-label="t('testSheet.pageSizeTooltip')">
+                    <option v-for="opt in pageSizeOptions" :key="opt" :value="opt">{{ opt }}</option>
+                  </select>
+                </div>
+              </div>
+              <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
+                {{ t("testSheet.ribbonGroupViewPage") }}
+              </div>
             </div>
 
-            <div class="flex h-7 items-center gap-1 rounded-md border bg-background px-1.5 text-[11px]" :title="t('testSheet.pageSizeTooltip')">
-              <span class="text-muted-foreground">{{ t("testSheet.pageSizeLabel") }}</span>
-              <select v-model.number="selectedPageSize" class="bg-transparent font-medium text-foreground outline-none cursor-pointer tabular-nums" :disabled="session.isExporting" :aria-label="t('testSheet.pageSizeTooltip')">
-                <option v-for="opt in pageSizeOptions" :key="opt" :value="opt">{{ opt }}</option>
-              </select>
+            <!-- Group 2: DB Sync -->
+            <div class="flex flex-col justify-between border-r border-slate-200/90 px-2 dark:border-slate-800">
+              <div class="flex items-center gap-1">
+                <button
+                  type="button"
+                  class="relative flex h-12 min-w-[52px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium transition-colors disabled:opacity-40"
+                  :class="totalChanges > 0 ? 'text-blue-700 hover:bg-blue-50 dark:text-blue-300 dark:hover:bg-blue-950/40' : 'text-muted-foreground'"
+                  :title="t('testSheet.workspaceImportTooltip')"
+                  :aria-label="t('testSheet.workspaceImportButton')"
+                  :disabled="totalChanges === 0 || session.isImporting || session.isExporting"
+                  @click="openApplyDialog('changes')"
+                >
+                  <Upload class="h-4 w-4" />
+                  <span class="leading-none">{{ t("testSheet.ribbonCommitChanges") }}</span>
+                  <span v-if="totalChanges > 0" class="absolute top-0.5 right-0.5 rounded-full bg-blue-600 px-1 text-[9px] leading-tight text-white tabular-nums">{{ totalChanges }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="relative flex h-12 min-w-[52px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium transition-colors disabled:opacity-40"
+                  :class="totalFullSyncRows > 0 ? 'text-sky-700 hover:bg-sky-50 dark:text-sky-300 dark:hover:bg-sky-950/40' : 'text-muted-foreground'"
+                  :title="t('testSheet.workspaceFullSyncTooltip')"
+                  :aria-label="t('testSheet.workspaceFullSyncButton')"
+                  :disabled="totalFullSyncRows === 0 || session.isImporting || session.isExporting"
+                  @click="openApplyDialog('full-sync')"
+                >
+                  <DatabaseZap class="h-4 w-4" />
+                  <span class="leading-none">{{ t("testSheet.ribbonFullSync") }}</span>
+                  <span v-if="totalFullSyncRows > 0" class="absolute top-0.5 right-0.5 rounded-full bg-sky-600 px-1 text-[9px] leading-tight text-white tabular-nums">{{ totalFullSyncRows }}</span>
+                </button>
+              </div>
+              <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
+                {{ t("testSheet.ribbonGroupDbSync") }}
+              </div>
             </div>
 
-            <Button
-              size="sm"
-              variant="default"
-              class="h-7 gap-1 bg-blue-600 px-2 text-xs text-white hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600"
-              :title="t('testSheet.workspaceImportTooltip')"
-              :aria-label="t('testSheet.workspaceImportButton')"
-              :disabled="totalChanges === 0 || session.isImporting || session.isExporting"
-              @click="openApplyDialog('changes')"
-            >
-              <Upload class="h-3.5 w-3.5" />
-              <span v-if="totalChanges > 0" class="rounded bg-white/20 px-1 text-[10px] tabular-nums">{{ totalChanges }}</span>
-            </Button>
+            <!-- Group 3: Compare & Refresh -->
+            <div class="flex flex-col justify-between border-r border-slate-200/90 px-2 dark:border-slate-800">
+              <div class="flex items-center gap-1">
+                <button
+                  type="button"
+                  class="flex h-12 min-w-[48px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-40 dark:text-blue-300 dark:hover:bg-blue-950/40 transition-colors"
+                  :title="t('testSheet.workspaceDiffTooltip')"
+                  :aria-label="t('testSheet.workspaceDiffButton')"
+                  :disabled="session.isDiffing || session.isExporting"
+                  @click="handleDiff"
+                >
+                  <Loader2 v-if="session.isDiffing" class="h-4 w-4 animate-spin" />
+                  <GitCompareArrows v-else class="h-4 w-4" />
+                  <span class="leading-none">{{ t("testSheet.ribbonDiffDb") }}</span>
+                </button>
+                <div class="flex flex-col gap-0.5">
+                  <button
+                    type="button"
+                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted disabled:opacity-40 transition-colors"
+                    :title="t('testSheet.refreshBaselineTooltip')"
+                    :aria-label="t('testSheet.refreshBaseline')"
+                    :disabled="session.isDiffing || session.isExporting"
+                    @click="handleRefreshBaseline"
+                  >
+                    <BookmarkCheck class="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>{{ t("testSheet.ribbonRefreshBaseline") }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted disabled:opacity-40 transition-colors"
+                    :title="t('testSheet.reExportTooltip')"
+                    :aria-label="t('testSheet.reExport')"
+                    :disabled="session.isExporting"
+                    @click="handleReExport"
+                  >
+                    <Loader2 v-if="session.isExporting" class="h-3.5 w-3.5 animate-spin text-blue-600" />
+                    <RotateCw v-else class="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>{{ t("testSheet.ribbonReExport") }}</span>
+                  </button>
+                </div>
+              </div>
+              <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
+                {{ t("testSheet.ribbonGroupCompareRefresh") }}
+              </div>
+            </div>
 
-            <Button
-              size="sm"
-              variant="default"
-              class="h-7 gap-1 bg-sky-600 px-2 text-xs text-white hover:bg-sky-700 dark:bg-sky-500 dark:hover:bg-sky-600"
-              :title="t('testSheet.workspaceFullSyncTooltip')"
-              :aria-label="t('testSheet.workspaceFullSyncButton')"
-              :disabled="totalFullSyncRows === 0 || session.isImporting || session.isExporting"
-              @click="openApplyDialog('full-sync')"
-            >
-              <DatabaseZap class="h-3.5 w-3.5" />
-              <span v-if="totalFullSyncRows > 0" class="rounded bg-white/20 px-1 text-[10px] tabular-nums">{{ totalFullSyncRows }}</span>
-            </Button>
+            <!-- Group 4: Display & View Tools -->
+            <div class="flex flex-col justify-between border-r border-slate-200/90 px-2 dark:border-slate-800">
+              <div class="flex items-center gap-1.5">
+                <div class="flex flex-col gap-0.5">
+                  <button
+                    type="button"
+                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors"
+                    :class="showFormatRibbon ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
+                    :title="showFormatRibbon ? t('testSheet.hideFormatRibbonTooltip') : t('testSheet.showFormatRibbonTooltip')"
+                    :aria-label="t('testSheet.formatRibbonToggle')"
+                    :aria-pressed="showFormatRibbon"
+                    @click="showFormatRibbon = !showFormatRibbon"
+                  >
+                    <Palette class="h-3.5 w-3.5" />
+                    <span>{{ t("testSheet.ribbonFormatBar") }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors"
+                    :class="showCodeCommentLabels ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
+                    :title="t('testSheet.showCodeMeaningsTooltip')"
+                    :aria-label="t('testSheet.showCodeMeanings')"
+                    :aria-pressed="showCodeCommentLabels"
+                    @click="showCodeCommentLabels = !showCodeCommentLabels"
+                  >
+                    <Tag class="h-3.5 w-3.5" />
+                    <span>{{ t("testSheet.showCodeMeanings") }}</span>
+                  </button>
+                </div>
+                <div class="flex flex-col gap-0.5">
+                  <button
+                    type="button"
+                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors"
+                    :class="session.viewMode === 'chart' ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
+                    :title="t('testSheet.chartTimelineTitle')"
+                    :aria-label="t('testSheet.chartView')"
+                    :aria-pressed="session.viewMode === 'chart'"
+                    @click="testSheetStore.setViewMode(session.id, session.viewMode === 'chart' ? 'sheet' : 'chart')"
+                  >
+                    <Clock class="h-3.5 w-3.5" />
+                    <span>{{ t("testSheet.chartView") }}</span>
+                  </button>
+                  <div class="flex items-center gap-0.5">
+                    <button type="button" class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted transition-colors" :title="t('testSheet.expandAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, false)">
+                      <ChevronsUpDown class="h-3.5 w-3.5" />
+                      <span>{{ t("testSheet.ribbonExpandAll") }}</span>
+                    </button>
+                    <button type="button" class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted transition-colors" :title="t('testSheet.collapseAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, true)">
+                      <ChevronsDownUp class="h-3.5 w-3.5" />
+                      <span>{{ t("testSheet.ribbonCollapseAll") }}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
+                {{ t("testSheet.ribbonGroupDisplay") }}
+              </div>
+            </div>
 
-            <Button
-              size="icon"
-              variant="outline"
-              class="h-7 w-7 border-blue-200 bg-blue-50/90 text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-200 dark:hover:bg-blue-900/60"
-              :title="t('testSheet.workspaceDiffTooltip')"
-              :aria-label="t('testSheet.workspaceDiffButton')"
-              :disabled="session.isDiffing || session.isExporting"
-              @click="handleDiff"
-            >
-              <Loader2 v-if="session.isDiffing" class="h-3.5 w-3.5 animate-spin" />
-              <GitCompareArrows v-else class="h-3.5 w-3.5" />
-            </Button>
-
-            <Button
-              size="icon"
-              variant="outline"
-              class="h-7 w-7 border-blue-200 bg-blue-50/90 text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-200 dark:hover:bg-blue-900/60"
-              :title="t('testSheet.refreshBaselineTooltip')"
-              :aria-label="t('testSheet.refreshBaseline')"
-              :disabled="session.isDiffing || session.isExporting"
-              @click="handleRefreshBaseline"
-            >
-              <BookmarkCheck class="h-3.5 w-3.5" />
-            </Button>
-
-            <Button
-              size="icon"
-              variant="ghost"
-              class="h-7 w-7 bg-blue-50/70 text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:bg-blue-950/35 dark:text-blue-200 dark:hover:bg-blue-900/50"
-              :title="t('testSheet.reExportTooltip')"
-              :aria-label="t('testSheet.reExport')"
-              :disabled="session.isExporting"
-              @click="handleReExport"
-            >
-              <Loader2 v-if="session.isExporting" class="h-3.5 w-3.5 animate-spin" />
-              <RotateCw v-else class="h-3.5 w-3.5" />
-            </Button>
-
-            <Button
-              size="icon"
-              variant="outline"
-              class="h-7 w-7 border-emerald-200 bg-emerald-50/80 text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/35 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
-              :title="t('testSheet.excelComExportTooltip')"
-              :aria-label="t('testSheet.excelComExportButton')"
-              :disabled="isExcelComExporting || isExcelComReading || session.isExporting"
-              @click="handleExportToExcelCom"
-            >
-              <Loader2 v-if="isExcelComExporting" class="h-3.5 w-3.5 animate-spin" />
-              <ExcelActionIcon v-else direction="export" class="h-4 w-4" />
-            </Button>
-
-            <Button
-              size="icon"
-              variant="outline"
-              class="h-7 w-7 border-emerald-200 bg-emerald-50/80 text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/35 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
-              :title="t('testSheet.excelComReadTooltip')"
-              :aria-label="t('testSheet.excelComReadButton')"
-              :disabled="isExcelComReading || isExcelComExporting || session.isExporting"
-              @click="handleReadFromExcelCom"
-            >
-              <Loader2 v-if="isExcelComReading" class="h-3.5 w-3.5 animate-spin" />
-              <ExcelActionIcon v-else direction="import" class="h-4 w-4" />
-            </Button>
-
-            <Button
-              size="icon"
-              variant="ghost"
-              class="h-7 w-7 border"
-              :class="showFormatRibbon ? 'border-blue-300 bg-blue-100/90 text-blue-700 hover:bg-blue-200/80 hover:text-blue-800 dark:border-blue-700 dark:bg-blue-900/50 dark:text-blue-200' : 'border-transparent text-muted-foreground hover:bg-accent hover:text-foreground'"
-              :title="showFormatRibbon ? t('testSheet.hideFormatRibbonTooltip') : t('testSheet.showFormatRibbonTooltip')"
-              :aria-label="t('testSheet.formatRibbonToggle')"
-              :aria-pressed="showFormatRibbon"
-              @click="showFormatRibbon = !showFormatRibbon"
-            >
-              <Palette class="h-3.5 w-3.5" />
-            </Button>
-
-            <Button
-              size="icon"
-              variant="ghost"
-              class="h-7 w-7 border"
-              :class="
-                showCodeCommentLabels ? 'border-blue-200 bg-blue-100/90 text-blue-700 hover:bg-blue-200/80 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-900/45 dark:text-blue-200 dark:hover:bg-blue-900/60' : 'border-transparent text-muted-foreground hover:bg-accent hover:text-foreground'
-              "
-              :title="t('testSheet.showCodeMeaningsTooltip')"
-              :aria-label="t('testSheet.showCodeMeanings')"
-              :aria-pressed="showCodeCommentLabels"
-              @click="showCodeCommentLabels = !showCodeCommentLabels"
-            >
-              <Tag class="h-3.5 w-3.5" />
-            </Button>
-
-            <Button
-              size="icon"
-              variant="ghost"
-              class="h-7 w-7 border"
-              :class="
-                session.viewMode === 'chart'
-                  ? 'border-blue-200 bg-blue-100/90 text-blue-700 hover:bg-blue-200/80 hover:text-blue-800 dark:border-blue-800/60 dark:bg-blue-900/45 dark:text-blue-200 dark:hover:bg-blue-900/60'
-                  : 'border-transparent text-muted-foreground hover:bg-accent hover:text-foreground'
-              "
-              :title="t('testSheet.chartTimelineTitle')"
-              :aria-label="t('testSheet.chartView')"
-              :aria-pressed="session.viewMode === 'chart'"
-              @click="testSheetStore.setViewMode(session.id, session.viewMode === 'chart' ? 'sheet' : 'chart')"
-            >
-              <Clock class="h-3.5 w-3.5" />
-            </Button>
-
-            <Button variant="ghost" size="icon" class="h-7 w-7" :title="t('testSheet.expandAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, false)">
-              <ChevronsUpDown class="h-3.5 w-3.5" />
-            </Button>
-            <Button variant="ghost" size="icon" class="h-7 w-7" :title="t('testSheet.collapseAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, true)">
-              <ChevronsDownUp class="h-3.5 w-3.5" />
-            </Button>
+            <!-- Group 5: Excel Interop (Far Right) -->
+            <div class="flex flex-col justify-between pl-2">
+              <div class="flex items-center gap-1">
+                <button
+                  type="button"
+                  class="flex h-12 min-w-[50px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-40 dark:text-emerald-300 dark:hover:bg-emerald-950/40 transition-colors"
+                  :title="t('testSheet.excelComExportTooltip')"
+                  :aria-label="t('testSheet.excelComExportButton')"
+                  :disabled="isExcelComExporting || isExcelComReading || session.isExporting"
+                  @click="handleExportToExcelCom"
+                >
+                  <Loader2 v-if="isExcelComExporting" class="h-4 w-4 animate-spin" />
+                  <ExcelActionIcon v-else direction="export" class="h-4 w-4" />
+                  <span class="leading-none">{{ t("testSheet.ribbonExportExcel") }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex h-12 min-w-[50px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-40 dark:text-emerald-300 dark:hover:bg-emerald-950/40 transition-colors"
+                  :title="t('testSheet.excelComReadTooltip')"
+                  :aria-label="t('testSheet.excelComReadButton')"
+                  :disabled="isExcelComReading || isExcelComExporting || session.isExporting"
+                  @click="handleReadFromExcelCom"
+                >
+                  <Loader2 v-if="isExcelComReading" class="h-4 w-4 animate-spin" />
+                  <ExcelActionIcon v-else direction="import" class="h-4 w-4" />
+                  <span class="leading-none">{{ t("testSheet.ribbonReadExcel") }}</span>
+                </button>
+              </div>
+              <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
+                {{ t("testSheet.ribbonGroupExcel") }}
+              </div>
+            </div>
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div class="flex flex-wrap items-center gap-1">
-            <button v-for="sec in session.sections" :key="sec.id" type="button" class="inline-flex items-center gap-1 rounded border bg-background px-2 py-0.5 text-[11px] hover:bg-muted transition-colors" @click="scrollToSection(sec.id)">
-              <span class="font-mono text-muted-foreground">#{{ sec.statementIndex + 1 }}</span>
-              <span class="font-medium">{{ sec.title }}</span>
-              <span v-if="sectionChangeCounts(sec).total > 0" class="rounded bg-amber-500/20 px-1 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-                {{ sectionChangeCounts(sec).total }}
-              </span>
-            </button>
+        <div v-if="session.viewMode === 'diff'" class="flex items-center justify-end gap-3 border-t border-slate-200/80 pt-1.5 text-[11px] dark:border-slate-800">
+          <div v-if="session.lastDiffAt" class="flex items-center gap-1.5">
+            <span class="text-muted-foreground">{{ t("testSheet.diffSummaryTables", { count: diffSummary.changedTables }) }}</span>
+            <span v-if="diffSummary.added > 0" class="font-semibold text-emerald-600">+{{ diffSummary.added }}</span>
+            <span v-if="diffSummary.modified > 0" class="font-semibold text-amber-600">~{{ diffSummary.modified }}</span>
+            <span v-if="diffSummary.removed > 0" class="font-semibold text-red-600">-{{ diffSummary.removed }}</span>
           </div>
-
-          <div v-if="session.viewMode === 'diff'" class="flex items-center gap-3 text-[11px]">
-            <div v-if="session.lastDiffAt" class="flex items-center gap-1.5">
-              <span class="text-muted-foreground">{{ t("testSheet.diffSummaryTables", { count: diffSummary.changedTables }) }}</span>
-              <span v-if="diffSummary.added > 0" class="font-semibold text-emerald-600">+{{ diffSummary.added }}</span>
-              <span v-if="diffSummary.modified > 0" class="font-semibold text-amber-600">~{{ diffSummary.modified }}</span>
-              <span v-if="diffSummary.removed > 0" class="font-semibold text-red-600">-{{ diffSummary.removed }}</span>
-            </div>
-            <label class="flex items-center gap-1.5 cursor-pointer select-none">
-              <Switch v-model="onlyChangedDiff" />
-              <span>{{ t("testSheet.onlyChanges") }}</span>
-            </label>
-          </div>
+          <label class="flex items-center gap-1.5 cursor-pointer select-none">
+            <Switch v-model="onlyChangedDiff" />
+            <span>{{ t("testSheet.onlyChanges") }}</span>
+          </label>
         </div>
         <div v-if="session.isExporting && session.exportProgress" class="space-y-1 rounded border border-blue-200/80 bg-blue-50/60 px-2.5 py-1.5 text-[11px] dark:border-blue-800/50 dark:bg-blue-950/30">
           <div class="flex items-center justify-between gap-2">

@@ -1,9 +1,25 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Clock, ExternalLink, Sparkles } from "@lucide/vue";
+import { CalendarClock, Check, ChevronDown, Clock, ExternalLink, Maximize2, MoveHorizontal, Sparkles, Undo2 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
-import { buildAdaptiveTimeScale, buildTestSheetTimelineModel, formatDurationCompact, formatElapsedDhms, type TestSheetTimelineColumnRole, type TestSheetTimelineEvent, type TestSheetTimelineRowTrack } from "@/lib/testSheet/testSheetChart";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useTestSheetStore } from "@/stores/testSheetStore";
+import { applyDateDeltaToCell, type DateTimeDelta } from "@/lib/testSheet/testSheetDate";
+import {
+  buildAdaptiveTimeScale,
+  buildTestSheetTimelineModel,
+  formatDurationCompact,
+  formatElapsedDhms,
+  formatShortTimestamp,
+  formatTimestampForCell,
+  snapTimestampMs,
+  type TestSheetTimelineColumnRole,
+  type TestSheetTimelineEvent,
+  type TestSheetTimelineRowTrack,
+  type TestSheetTimelineScale,
+} from "@/lib/testSheet/testSheetChart";
+import type { CellValue } from "@/lib/dataGrid/cellValue";
 import type { TestSheetSession } from "@/types/testSheet";
 
 const props = defineProps<{
@@ -15,6 +31,7 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+const testSheetStore = useTestSheetStore();
 
 const activeColumnOverrides = ref<Record<string, number[]>>({});
 const selectedTrack = ref<TestSheetTimelineRowTrack | null>(null);
@@ -22,6 +39,74 @@ const selectedEvent = ref<TestSheetTimelineEvent | null>(null);
 const hoveredEvent = ref<TestSheetTimelineEvent | null>(null);
 const hoveredTrack = ref<TestSheetTimelineRowTrack | null>(null);
 const hoverAnchor = ref<{ xPct: number; rowTrackId: string } | null>(null);
+
+type AdjustScope = "all" | "table" | "row";
+const adjustScope = ref<AdjustScope>("all");
+const chartUndoStack = ref<string[][]>([]);
+const sliderHours = ref(0);
+const adjustColumnsOpen = ref(false);
+/** Null means all temporal columns are targeted; otherwise only column names (lowercased) in this list. */
+const customAdjustColumnNames = ref<string[] | null>(null);
+
+const allTemporalColumnNames = computed<string[]>(() => {
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const g of timelineModel.value.groups) {
+    for (const col of g.availableColumns) {
+      const lower = col.name.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        names.push(col.name);
+      }
+    }
+  }
+  return names;
+});
+
+function isAdjustColumnSelected(colName: string): boolean {
+  if (customAdjustColumnNames.value === null) return true;
+  return customAdjustColumnNames.value.includes(colName.toLowerCase());
+}
+
+function toggleAdjustColumnName(colName: string) {
+  const lower = colName.toLowerCase();
+  const allLower = allTemporalColumnNames.value.map((n) => n.toLowerCase());
+  const current = new Set(customAdjustColumnNames.value ?? allLower);
+  if (current.has(lower)) {
+    current.delete(lower);
+  } else {
+    current.add(lower);
+  }
+  customAdjustColumnNames.value = current.size === allLower.length ? null : [...current];
+}
+
+function selectAllAdjustColumns() {
+  customAdjustColumnNames.value = null;
+}
+
+const adjustColumnsSummary = computed(() => {
+  if (customAdjustColumnNames.value === null) return t("testSheet.chartAdjustColumnsAll");
+  return `${customAdjustColumnNames.value.length}/${allTemporalColumnNames.value.length}`;
+});
+
+interface TimelineDragState {
+  mode: "event" | "track";
+  track: TestSheetTimelineRowTrack;
+  event?: TestSheetTimelineEvent;
+  startTs: number;
+  previewTs: number;
+  deltaMs: number;
+  svgRect: DOMRect;
+  moved: boolean;
+}
+
+const dragState = ref<TimelineDragState | null>(null);
+let cleanupDragListeners: (() => void) | null = null;
+
+onBeforeUnmount(() => {
+  cleanupDragListeners?.();
+  cleanupDragListeners = null;
+});
 
 const timelineModel = computed(() => buildTestSheetTimelineModel(props.session.sections, activeColumnOverrides.value));
 
@@ -67,7 +152,21 @@ const svgWidth = 820;
 const svgPadLeft = 22;
 const svgPadRight = 22;
 
-const timeScale = computed(() => buildAdaptiveTimeScale(timelineModel.value.allEvents));
+const lockedTimeScale = ref<TestSheetTimelineScale | null>(null);
+
+function fitTimeAxisToCurrentEvents() {
+  lockedTimeScale.value = buildAdaptiveTimeScale(timelineModel.value.allEvents);
+}
+
+watch(
+  () => `${props.session.id}:${props.session.exportedAt}:${Object.values(activeColumnOverrides.value).flat().join(",")}`,
+  () => {
+    lockedTimeScale.value = buildAdaptiveTimeScale(timelineModel.value.allEvents);
+  },
+  { immediate: true },
+);
+
+const timeScale = computed(() => lockedTimeScale.value ?? buildAdaptiveTimeScale(timelineModel.value.allEvents));
 
 function ratioToSvgX(ratio: number): number {
   const usable = svgWidth - svgPadLeft - svgPadRight;
@@ -125,9 +224,257 @@ function isTrackCorrelated(track: TestSheetTimelineRowTrack): boolean {
 }
 
 const activeCrosshairX = computed<number | null>(() => {
+  if (dragState.value) {
+    return tsToSvgX(dragState.value.previewTs);
+  }
   const ev = hoveredEvent.value ?? selectedEvent.value;
   return ev ? tsToSvgX(ev.timestampMs) : null;
 });
+
+function isSectionEditable(sectionId: string): boolean {
+  const sec = props.session.sections.find((s) => s.id === sectionId);
+  return Boolean(sec?.editability.editable);
+}
+
+function readRawCellValue(sectionId: string, rowIndex: number, colIndex: number, isDraft: boolean): CellValue {
+  const sec = props.session.sections.find((s) => s.id === sectionId);
+  if (!sec) return null;
+  if (isDraft) return sec.newRows[rowIndex]?.[colIndex] ?? null;
+  const dirty = sec.dirtyRows[rowIndex];
+  if (dirty && Object.prototype.hasOwnProperty.call(dirty, colIndex)) {
+    return dirty[colIndex] ?? null;
+  }
+  return sec.workingRows[rowIndex]?.[colIndex] ?? null;
+}
+
+function clientXToSnappedTs(clientX: number, rect: DOMRect, fineGrained: boolean): number {
+  const padPx = (svgPadLeft / svgWidth) * rect.width;
+  const usablePx = Math.max(1, rect.width - padPx * 2);
+  const ratio = (clientX - rect.left - padPx) / usablePx;
+  const rawTs = timeScale.value.mapRatioToTs(ratio);
+  const span = Math.max(60_000, timeScale.value.maxTs - timeScale.value.minTs);
+  return snapTimestampMs(rawTs, span, fineGrained);
+}
+
+function startDragEvent(track: TestSheetTimelineRowTrack, ev: TestSheetTimelineEvent, startEvent: PointerEvent) {
+  if (startEvent.button !== 0 || !isSectionEditable(track.sectionId)) return;
+  const svgEl = (startEvent.currentTarget as Element | null)?.closest("svg");
+  if (!svgEl) return;
+  startEvent.preventDefault();
+  const svgRect = svgEl.getBoundingClientRect();
+  dragState.value = {
+    mode: "event",
+    track,
+    event: ev,
+    startTs: ev.timestampMs,
+    previewTs: ev.timestampMs,
+    deltaMs: 0,
+    svgRect,
+    moved: false,
+  };
+
+  const onMove = (moveEvent: PointerEvent) => {
+    const state = dragState.value;
+    if (!state) return;
+    const nextTs = clientXToSnappedTs(moveEvent.clientX, state.svgRect, moveEvent.shiftKey);
+    if (Math.abs(moveEvent.clientX - startEvent.clientX) > 3) {
+      state.moved = true;
+    }
+    state.previewTs = nextTs;
+    state.deltaMs = nextTs - state.startTs;
+  };
+
+  const onUp = () => {
+    cleanupDragListeners?.();
+    cleanupDragListeners = null;
+    const state = dragState.value;
+    dragState.value = null;
+    if (!state) return;
+    if (!state.moved || Math.abs(state.deltaMs) < 1000 || !state.event) {
+      selectEvent(track, ev);
+      return;
+    }
+    const rawVal = readRawCellValue(state.event.sectionId, state.event.rowIndex, state.event.columnIndex, state.event.isDraft);
+    const nextValue = formatTimestampForCell(state.previewTs, rawVal);
+    const touched = testSheetStore.applyTimelineTimestampEdits(props.session.id, [
+      {
+        sectionId: state.event.sectionId,
+        rowIndex: state.event.rowIndex,
+        colIndex: state.event.columnIndex,
+        isDraft: state.event.isDraft,
+        value: nextValue,
+      },
+    ]);
+    if (touched.length > 0) {
+      chartUndoStack.value.push(touched);
+    }
+  };
+
+  cleanupDragListeners = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
+
+function startDragTrackBar(track: TestSheetTimelineRowTrack, startEvent: PointerEvent) {
+  if (startEvent.button !== 0 || !isSectionEditable(track.sectionId)) return;
+  const svgEl = (startEvent.currentTarget as Element | null)?.closest("svg");
+  if (!svgEl) return;
+  startEvent.preventDefault();
+  const svgRect = svgEl.getBoundingClientRect();
+  const startAnchorTs = clientXToSnappedTs(startEvent.clientX, svgRect, startEvent.shiftKey);
+  dragState.value = {
+    mode: "track",
+    track,
+    startTs: startAnchorTs,
+    previewTs: startAnchorTs,
+    deltaMs: 0,
+    svgRect,
+    moved: false,
+  };
+
+  const onMove = (moveEvent: PointerEvent) => {
+    const state = dragState.value;
+    if (!state) return;
+    const nextTs = clientXToSnappedTs(moveEvent.clientX, state.svgRect, moveEvent.shiftKey);
+    if (Math.abs(moveEvent.clientX - startEvent.clientX) > 3) {
+      state.moved = true;
+    }
+    state.previewTs = nextTs;
+    state.deltaMs = nextTs - state.startTs;
+  };
+
+  const onUp = () => {
+    cleanupDragListeners?.();
+    cleanupDragListeners = null;
+    const state = dragState.value;
+    dragState.value = null;
+    if (!state || !state.moved || Math.abs(state.deltaMs) < 1000) return;
+    const edits = state.track.events.map((ev) => {
+      const rawVal = readRawCellValue(ev.sectionId, ev.rowIndex, ev.columnIndex, ev.isDraft);
+      return {
+        sectionId: ev.sectionId,
+        rowIndex: ev.rowIndex,
+        colIndex: ev.columnIndex,
+        isDraft: ev.isDraft,
+        value: formatTimestampForCell(ev.timestampMs + state.deltaMs, rawVal),
+      };
+    });
+    const touched = testSheetStore.applyTimelineTimestampEdits(props.session.id, edits);
+    if (touched.length > 0) {
+      chartUndoStack.value.push(touched);
+    }
+  };
+
+  cleanupDragListeners = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
+
+function getScopedEvents(): TestSheetTimelineEvent[] {
+  let base: TestSheetTimelineEvent[];
+  if (adjustScope.value === "row" && selectedTrack.value) {
+    base = timelineModel.value.allEvents.filter((ev) => ev.trackId === selectedTrack.value!.id);
+  } else if (adjustScope.value === "table" && selectedTrack.value) {
+    base = timelineModel.value.allEvents.filter((ev) => ev.sectionId === selectedTrack.value!.sectionId);
+  } else {
+    base = timelineModel.value.allEvents;
+  }
+  if (customAdjustColumnNames.value === null) return base;
+  const allowed = new Set(customAdjustColumnNames.value);
+  return base.filter((ev) => allowed.has(ev.columnName.toLowerCase()));
+}
+
+function applyBatchDeltaMs(deltaMs: number) {
+  const scoped = getScopedEvents();
+  if (scoped.length === 0 || deltaMs === 0) return;
+  const edits = scoped
+    .filter((ev) => isSectionEditable(ev.sectionId))
+    .map((ev) => {
+      const rawVal = readRawCellValue(ev.sectionId, ev.rowIndex, ev.columnIndex, ev.isDraft);
+      return {
+        sectionId: ev.sectionId,
+        rowIndex: ev.rowIndex,
+        colIndex: ev.columnIndex,
+        isDraft: ev.isDraft,
+        value: formatTimestampForCell(ev.timestampMs + deltaMs, rawVal),
+      };
+    });
+  const touched = testSheetStore.applyTimelineTimestampEdits(props.session.id, edits);
+  if (touched.length > 0) {
+    chartUndoStack.value.push(touched);
+  }
+}
+
+function applyBatchCalendarDelta(delta: DateTimeDelta) {
+  const scoped = getScopedEvents();
+  if (scoped.length === 0) return;
+  const edits = scoped
+    .filter((ev) => isSectionEditable(ev.sectionId))
+    .map((ev) => {
+      const rawVal = readRawCellValue(ev.sectionId, ev.rowIndex, ev.columnIndex, ev.isDraft);
+      const nextVal = applyDateDeltaToCell(rawVal, delta);
+      if (nextVal === undefined) return null;
+      return {
+        sectionId: ev.sectionId,
+        rowIndex: ev.rowIndex,
+        colIndex: ev.columnIndex,
+        isDraft: ev.isDraft,
+        value: nextVal,
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+  const touched = testSheetStore.applyTimelineTimestampEdits(props.session.id, edits);
+  if (touched.length > 0) {
+    chartUndoStack.value.push(touched);
+  }
+}
+
+function alignScopedLatestToNow() {
+  const scoped = getScopedEvents();
+  if (scoped.length === 0) return;
+  const maxScopedTs = scoped.reduce((m, ev) => Math.max(m, ev.timestampMs), Number.NEGATIVE_INFINITY);
+  if (!Number.isFinite(maxScopedTs)) return;
+  applyBatchDeltaMs(Date.now() - maxScopedTs);
+}
+
+function undoLastChartAdjustment() {
+  const batch = chartUndoStack.value.pop();
+  if (!batch) return;
+  for (const secId of batch) {
+    testSheetStore.undoSection(props.session.id, secId);
+  }
+}
+
+function commitSliderHours() {
+  const hours = sliderHours.value;
+  sliderHours.value = 0;
+  if (hours !== 0) {
+    applyBatchDeltaMs(hours * 3_600_000);
+  }
+}
+
+const scopedEventIdsForSlider = computed(() => {
+  if (sliderHours.value === 0) return null;
+  return new Set(getScopedEvents().map((e) => e.id));
+});
+
+function effectiveEventTs(track: TestSheetTimelineRowTrack, ev: TestSheetTimelineEvent): number {
+  const state = dragState.value;
+  if (state) {
+    if (state.mode === "event" && state.event?.id === ev.id) return state.previewTs;
+    if (state.mode === "track" && state.track.id === track.id) return ev.timestampMs + state.deltaMs;
+  }
+  if (sliderHours.value !== 0 && scopedEventIdsForSlider.value?.has(ev.id)) {
+    return ev.timestampMs + sliderHours.value * 3_600_000;
+  }
+  return ev.timestampMs;
+}
 
 const globalFirstCreateTs = computed<number | null>(() => {
   const firstCreate = timelineModel.value.allEvents.find((ev) => ev.role === "create");
@@ -286,7 +633,87 @@ function selectTrack(track: TestSheetTimelineRowTrack) {
         <span class="inline-flex items-center gap-1"><span class="inline-block h-2.5 w-2.5 rounded-full bg-emerald-500" /> {{ t("testSheet.chartTimelineCreate") }}</span>
         <span class="inline-flex items-center gap-1"><span class="inline-block h-2.5 w-2.5 rotate-45 bg-amber-500" /> {{ t("testSheet.chartTimelineUpdate") }}</span>
         <span class="inline-flex items-center gap-1"><span class="inline-block h-2.5 w-2.5 rounded-xs bg-sky-500" /> {{ t("testSheet.chartTimelineOther") }}</span>
+        <span class="inline-flex items-center gap-1"><MoveHorizontal class="h-3 w-3 text-blue-500" /> {{ t("testSheet.chartTimelineDragHint") }}</span>
         <span class="inline-flex items-center gap-1"><Sparkles class="h-3 w-3 text-blue-500" /> {{ t("testSheet.chartTimelineClickHint") }}</span>
+      </div>
+    </div>
+
+    <!-- Quick Batch Time-Adjustment Bar -->
+    <div v-if="timelineModel.allEvents.length > 0" class="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-card px-3 py-1.5 text-[11px]">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="inline-flex items-center gap-1 font-medium text-foreground">
+          <CalendarClock class="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+          {{ t("testSheet.chartAdjustTitle") }}
+        </span>
+        <div class="flex items-center rounded border bg-background p-0.5 text-[10px]">
+          <button type="button" class="rounded px-2 py-0.5 font-medium transition-colors" :class="adjustScope === 'all' ? 'bg-blue-600 text-white' : 'text-muted-foreground hover:bg-muted'" @click="adjustScope = 'all'">
+            {{ t("testSheet.chartAdjustScopeAll") }}
+          </button>
+          <button type="button" class="rounded px-2 py-0.5 font-medium transition-colors disabled:opacity-40" :class="adjustScope === 'table' ? 'bg-blue-600 text-white' : 'text-muted-foreground hover:bg-muted'" :disabled="!selectedTrack" @click="adjustScope = 'table'">
+            {{ t("testSheet.chartAdjustScopeTable") }}
+          </button>
+          <button type="button" class="rounded px-2 py-0.5 font-medium transition-colors disabled:opacity-40" :class="adjustScope === 'row' ? 'bg-blue-600 text-white' : 'text-muted-foreground hover:bg-muted'" :disabled="!selectedTrack" @click="adjustScope = 'row'">
+            {{ t("testSheet.chartAdjustScopeRow") }}
+          </button>
+        </div>
+
+        <!-- Customizable Target Time Columns -->
+        <Popover v-if="allTemporalColumnNames.length > 0" v-model:open="adjustColumnsOpen">
+          <PopoverTrigger as-child>
+            <Button size="sm" variant="outline" class="h-6 gap-1 px-2 text-[10px]" :class="customAdjustColumnNames !== null ? 'border-blue-300 bg-blue-50 text-blue-700 dark:border-blue-700 dark:bg-blue-950/50 dark:text-blue-200' : ''" :title="t('testSheet.chartAdjustColumnsTooltip')">
+              <span>{{ t("testSheet.chartAdjustColumnsLabel") }}: {{ adjustColumnsSummary }}</span>
+              <ChevronDown class="h-3 w-3 opacity-70" />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent class="w-56 p-2 space-y-1.5" align="start">
+            <div class="flex items-center justify-between border-b pb-1 text-[11px]">
+              <span class="font-medium text-foreground">{{ t("testSheet.chartAdjustColumnsLabel") }}</span>
+              <button type="button" class="text-[10px] text-blue-600 hover:underline dark:text-blue-400" @click="selectAllAdjustColumns">
+                {{ t("testSheet.chartAdjustColumnsAll") }}
+              </button>
+            </div>
+            <div class="max-h-48 overflow-y-auto space-y-0.5">
+              <button v-for="colName in allTemporalColumnNames" :key="colName" type="button" class="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left font-mono text-[11px] hover:bg-muted" @click="toggleAdjustColumnName(colName)">
+                <span class="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border" :class="isAdjustColumnSelected(colName) ? 'border-primary bg-primary text-primary-foreground' : 'border-muted-foreground/40'">
+                  <Check v-if="isAdjustColumnSelected(colName)" class="h-2.5 w-2.5" />
+                </span>
+                <span class="truncate">{{ colName }}</span>
+              </button>
+            </div>
+          </PopoverContent>
+        </Popover>
+      </div>
+
+      <!-- 24-Hour Relative Slider (-12h .. +12h, step 1h) -->
+      <div class="flex items-center gap-2 rounded border bg-background px-2 py-0.5">
+        <span class="text-[10px] text-muted-foreground tabular-nums">-12{{ t("testSheet.chartUnitHour") }}</span>
+        <input v-model.number="sliderHours" type="range" min="-12" max="12" step="1" class="h-1.5 w-32 accent-blue-600 cursor-pointer" :title="t('testSheet.chartAdjustSliderTooltip')" @change="commitSliderHours" />
+        <span class="text-[10px] text-muted-foreground tabular-nums">+12{{ t("testSheet.chartUnitHour") }}</span>
+        <span class="min-w-[46px] text-right font-mono text-[10px] font-semibold tabular-nums" :class="sliderHours === 0 ? 'text-muted-foreground' : 'text-blue-600 dark:text-blue-400'"> {{ sliderHours > 0 ? `+${sliderHours}` : sliderHours }}{{ t("testSheet.chartUnitHour") }} </span>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-1">
+        <Button size="sm" variant="outline" class="h-6 px-1.5 text-[10px]" @click="applyBatchCalendarDelta({ months: -1 })">-1{{ t("testSheet.chartUnitMonth") }}</Button>
+        <Button size="sm" variant="outline" class="h-6 px-1.5 text-[10px]" @click="applyBatchDeltaMs(-86_400_000)">-1{{ t("testSheet.chartUnitDay") }}</Button>
+        <Button size="sm" variant="outline" class="h-6 px-1.5 text-[10px]" @click="applyBatchDeltaMs(-3_600_000)">-1{{ t("testSheet.chartUnitHour") }}</Button>
+        <Button size="sm" variant="outline" class="h-6 px-1.5 text-[10px]" @click="applyBatchDeltaMs(-600_000)">-10{{ t("testSheet.chartUnitMinute") }}</Button>
+        <span class="mx-0.5 h-4 w-px bg-border" />
+        <Button size="sm" variant="outline" class="h-6 px-1.5 text-[10px]" @click="applyBatchDeltaMs(600_000)">+10{{ t("testSheet.chartUnitMinute") }}</Button>
+        <Button size="sm" variant="outline" class="h-6 px-1.5 text-[10px]" @click="applyBatchDeltaMs(3_600_000)">+1{{ t("testSheet.chartUnitHour") }}</Button>
+        <Button size="sm" variant="outline" class="h-6 px-1.5 text-[10px]" @click="applyBatchDeltaMs(86_400_000)">+1{{ t("testSheet.chartUnitDay") }}</Button>
+        <Button size="sm" variant="outline" class="h-6 px-1.5 text-[10px]" @click="applyBatchCalendarDelta({ months: 1 })">+1{{ t("testSheet.chartUnitMonth") }}</Button>
+        <span class="mx-0.5 h-4 w-px bg-border" />
+        <Button size="sm" variant="secondary" class="h-6 px-2 text-[10px]" :title="t('testSheet.chartAdjustAlignNowTooltip')" @click="alignScopedLatestToNow">
+          {{ t("testSheet.chartAdjustAlignNow") }}
+        </Button>
+        <Button size="sm" variant="outline" class="h-6 gap-1 px-2 text-[10px]" :title="t('testSheet.chartAdjustFitAxisTooltip')" @click="fitTimeAxisToCurrentEvents">
+          <Maximize2 class="h-3 w-3" />
+          {{ t("testSheet.chartAdjustFitAxis") }}
+        </Button>
+        <Button size="sm" variant="ghost" class="h-6 gap-1 px-2 text-[10px]" :disabled="chartUndoStack.length === 0" @click="undoLastChartAdjustment">
+          <Undo2 class="h-3 w-3" />
+          {{ t("testSheet.chartAdjustUndo") }}
+        </Button>
       </div>
     </div>
 
@@ -392,26 +819,58 @@ function selectTrack(track: TestSheetTimelineRowTrack) {
                     <line v-if="activeCrosshairX !== null" :x1="activeCrosshairX" y1="0" :x2="activeCrosshairX" y2="64" stroke="#3b82f6" stroke-opacity="0.55" stroke-width="1.2" stroke-dasharray="3 2" />
                     <!-- Track baseline -->
                     <line x1="0" y1="32" :x2="svgWidth" y2="32" stroke="currentColor" stroke-opacity="0.12" stroke-width="1" />
-                    <!-- Lifespan bar -->
-                    <line v-if="track.maxTs > track.minTs" :x1="tsToSvgX(track.minTs)" y1="32" :x2="tsToSvgX(track.maxTs)" y2="32" stroke="#64748b" stroke-opacity="0.55" stroke-width="3" stroke-linecap="round" />
+                    <!-- Lifespan bar (drag horizontally to shift entire row's timestamps together) -->
+                    <line
+                      v-if="track.maxTs > track.minTs"
+                      :x1="tsToSvgX(dragState?.mode === 'track' && dragState.track.id === track.id ? track.minTs + dragState.deltaMs : track.minTs)"
+                      y1="32"
+                      :x2="tsToSvgX(dragState?.mode === 'track' && dragState.track.id === track.id ? track.maxTs + dragState.deltaMs : track.maxTs)"
+                      y2="32"
+                      :stroke="dragState?.mode === 'track' && dragState.track.id === track.id ? '#2563eb' : '#64748b'"
+                      stroke-opacity="0.65"
+                      stroke-width="4"
+                      stroke-linecap="round"
+                      :class="isSectionEditable(track.sectionId) ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'"
+                      @pointerdown.stop="startDragTrackBar(track, $event)"
+                    />
                     <!-- Radial fan-out leader lines -->
                     <line v-for="pill in trackFanPills(track)" :key="`leader-${pill.id}`" :x1="pill.svgX" y1="32" :x2="fanLeaderTarget(pill).x2" :y2="fanLeaderTarget(pill).y2" stroke="#94a3b8" stroke-opacity="0.5" stroke-width="1" />
                     <!-- Events -->
-                    <g v-for="ev in track.events" :key="ev.id" class="cursor-pointer" @mouseenter="onEventMouseEnter(track, ev)" @mouseleave="onEventMouseLeave" @click.stop="selectEvent(track, ev)">
+                    <g v-for="ev in track.events" :key="ev.id" :class="isSectionEditable(track.sectionId) ? 'cursor-ew-resize' : 'cursor-pointer'" @mouseenter="onEventMouseEnter(track, ev)" @mouseleave="onEventMouseLeave" @pointerdown.stop="startDragEvent(track, ev, $event)">
                       <title>{{ eventTooltipText(track, ev) }}</title>
                       <circle
                         v-if="ev.role === 'create'"
-                        :cx="tsToSvgX(ev.timestampMs)"
+                        :cx="tsToSvgX(effectiveEventTs(track, ev))"
                         cy="32"
                         :r="selectedEvent?.id === ev.id ? 6.5 : hoveredEvent?.id === ev.id ? 6 : 4.5"
                         :fill="roleColor(ev.role)"
                         :stroke="selectedEvent?.id === ev.id ? '#2563eb' : ev.isDraft ? '#0f172a' : '#ffffff'"
                         stroke-width="1.5"
                       />
-                      <rect v-else-if="ev.role === 'update'" :x="tsToSvgX(ev.timestampMs) - 4.5" y="27.5" width="9" height="9" :transform="`rotate(45 ${tsToSvgX(ev.timestampMs)} 32)`" :fill="roleColor(ev.role)" :stroke="selectedEvent?.id === ev.id ? '#2563eb' : '#ffffff'" stroke-width="1.5" />
-                      <rect v-else :x="tsToSvgX(ev.timestampMs) - 4" y="28" width="8" height="8" rx="1.5" :fill="roleColor(ev.role)" :stroke="selectedEvent?.id === ev.id ? '#2563eb' : '#ffffff'" stroke-width="1.5" />
+                      <rect
+                        v-else-if="ev.role === 'update'"
+                        :x="tsToSvgX(effectiveEventTs(track, ev)) - 4.5"
+                        y="27.5"
+                        width="9"
+                        height="9"
+                        :transform="`rotate(45 ${tsToSvgX(effectiveEventTs(track, ev))} 32)`"
+                        :fill="roleColor(ev.role)"
+                        :stroke="selectedEvent?.id === ev.id ? '#2563eb' : '#ffffff'"
+                        stroke-width="1.5"
+                      />
+                      <rect v-else :x="tsToSvgX(effectiveEventTs(track, ev)) - 4" y="28" width="8" height="8" rx="1.5" :fill="roleColor(ev.role)" :stroke="selectedEvent?.id === ev.id ? '#2563eb' : '#ffffff'" stroke-width="1.5" />
                     </g>
                   </svg>
+                  <!-- Live Drag Preview Pill -->
+                  <div
+                    v-if="dragState && dragState.moved && dragState.track.id === track.id"
+                    class="pointer-events-none absolute -top-2 z-40 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-md border border-blue-400 bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-md"
+                    :style="{ left: `${Math.min(86, Math.max(14, ratioToPercent(timeScale.mapTsToRatio(dragState.previewTs))))}%` }"
+                  >
+                    <span v-if="dragState.mode === 'event'">{{ formatShortTimestamp(dragState.previewTs) }}</span>
+                    <span v-else>{{ t("testSheet.chartTimelineRowShift") }}</span>
+                    <span class="ml-1.5 font-mono opacity-90">({{ dragState.deltaMs >= 0 ? "+" : "-" }}{{ formatDurationCompact(Math.abs(dragState.deltaMs)) }})</span>
+                  </div>
                   <!-- Fan-out floating pills (time column names + final STATUS code:meaning) -->
                   <span
                     v-for="pill in trackFanPills(track)"

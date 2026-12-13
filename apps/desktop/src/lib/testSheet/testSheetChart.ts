@@ -187,6 +187,7 @@ export interface TestSheetTimelineScale {
   ticks: TestSheetTimelineTick[];
   contextDateLabel: string | null;
   mapTsToRatio: (ts: number) => number;
+  mapRatioToTs: (ratio: number) => number;
 }
 
 export function formatAdaptiveTick(ms: number, spanMs: number, includeDate: boolean): string {
@@ -203,19 +204,62 @@ export function formatAdaptiveTick(ms: number, spanMs: number, includeDate: bool
   if (spanMs <= 6 * 3600_000) {
     return includeDate ? `${datePart} ${hm}` : hm;
   }
-  if (spanMs <= 48 * 3600_000) {
+  if (spanMs <= 48 * 3600_000 && d.getHours() !== 0) {
     return `${datePart} ${hm}`;
   }
-  if (spanMs <= 90 * 86_400_000) {
+  if (spanMs <= 180 * 86_400_000) {
     return datePart;
   }
   return fullDatePart;
 }
 
+function startOfDayMs(ms: number): number {
+  const d = new Date(ms);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime();
+}
+
+function endOfDayMs(ms: number): number {
+  const d = new Date(ms);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59, 999).getTime();
+}
+
+const FIVE_DAYS_MS = 5 * 86_400_000;
+
 function sameCalendarDay(aMs: number, bMs: number): boolean {
   const a = new Date(aMs);
   const b = new Date(bMs);
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+export function snapTimestampMs(ts: number, spanMs: number, fineGrained: boolean): number {
+  if (fineGrained) {
+    return Math.round(ts / 1000) * 1000;
+  }
+  let step = 60_000; // 1 min default
+  if (spanMs <= 5 * 60_000) step = 5_000; // 5s
+  else if (spanMs <= 30 * 60_000) step = 30_000; // 30s
+  else if (spanMs <= 6 * 3600_000) step = 60_000; // 1m
+  else if (spanMs <= 48 * 3600_000) step = 5 * 60_000; // 5m
+  else if (spanMs <= 30 * 86_400_000) step = 30 * 60_000; // 30m
+  else step = 3600_000; // 1h
+  return Math.round(ts / step) * step;
+}
+
+export function formatTimestampForCell(ms: number, originalValue?: CellValue): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  if (typeof originalValue === "string") {
+    const trimmed = originalValue.trim();
+    if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(trimmed)) {
+      return trimmed.includes("/") ? dateStr.replace(/-/g, "/") : dateStr;
+    }
+    const sep = trimmed.includes("T") ? "T" : " ";
+    const base = `${trimmed.includes("/") ? dateStr.replace(/-/g, "/") : dateStr}${sep}${timeStr}`;
+    return base;
+  }
+  return `${dateStr} ${timeStr}`;
 }
 
 export function buildAdaptiveTimeScale(events: readonly TestSheetTimelineEvent[]): TestSheetTimelineScale {
@@ -227,6 +271,7 @@ export function buildAdaptiveTimeScale(events: readonly TestSheetTimelineEvent[]
       ticks: [],
       contextDateLabel: null,
       mapTsToRatio: () => 0.5,
+      mapRatioToTs: () => Date.now(),
     };
   }
 
@@ -236,27 +281,27 @@ export function buildAdaptiveTimeScale(events: readonly TestSheetTimelineEvent[]
   const totalSpan = maxTs - minTs;
 
   if (uniqueSorted.length === 1 || totalSpan <= 0) {
+    // Provide a +/- 12 hour window around a single point so dragging/adjusting has room
+    const halfWindow = 12 * 3600_000;
     return {
       minTs,
       maxTs,
       gaps: [],
       ticks: [{ ts: minTs, ratio: 0.5, label: formatAdaptiveTick(minTs, 0, true) }],
       contextDateLabel: formatShortTimestamp(minTs).slice(0, 10),
-      mapTsToRatio: () => 0.5,
+      mapTsToRatio: (ts) => Math.max(0, Math.min(1, 0.5 + (ts - minTs) / (halfWindow * 2))),
+      mapRatioToTs: (ratio) => minTs + (ratio - 0.5) * halfWindow * 2,
     };
   }
 
   const allSameDay = sameCalendarDay(minTs, maxTs);
   const contextDateLabel = allSameDay ? formatShortTimestamp(minTs).slice(0, 10) : null;
 
-  // Identify large empty gaps to compress:
-  // A gap is compressed if it's > 25% of total span AND > 2 hours (when >= 3 unique timestamps exist).
+  // Compress empty gaps ONLY when the gap exceeds 5 days (> 5 * 86_400_000 ms).
   const rawGaps: number[] = [];
   for (let i = 0; i < uniqueSorted.length - 1; i += 1) {
     rawGaps.push(uniqueSorted[i + 1]! - uniqueSorted[i]!);
   }
-  const sortedPosGaps = [...rawGaps].filter((g) => g > 0).sort((a, b) => a - b);
-  const medianGap = sortedPosGaps[Math.floor(sortedPosGaps.length / 2)] ?? 0;
 
   interface Cluster {
     startTs: number;
@@ -273,7 +318,7 @@ export function buildAdaptiveTimeScale(events: readonly TestSheetTimelineEvent[]
   for (let i = 0; i < rawGaps.length; i += 1) {
     const gap = rawGaps[i]!;
     const nextTs = uniqueSorted[i + 1]!;
-    const isCompressible = uniqueSorted.length >= 3 && gap > 2 * 3600_000 && (gap > totalSpan * 0.25 || (medianGap > 0 && gap > medianGap * 12));
+    const isCompressible = gap > FIVE_DAYS_MS;
 
     if (isCompressible) {
       clusters.push({ startTs: curStart, endTs: curEnd, span: curEnd - curStart, r0: 0, r1: 0 });
@@ -284,6 +329,15 @@ export function buildAdaptiveTimeScale(events: readonly TestSheetTimelineEvent[]
     }
   }
   clusters.push({ startTs: curStart, endTs: curEnd, span: curEnd - curStart, r0: 0, r1: 0 });
+
+  // Align multi-day clusters to calendar day boundaries so ticks divide cleanly by day
+  for (const c of clusters) {
+    if (!sameCalendarDay(c.startTs, c.endTs)) {
+      c.startTs = startOfDayMs(c.startTs);
+      c.endTs = endOfDayMs(c.endTs) + 1;
+      c.span = c.endTs - c.startTs;
+    }
+  }
 
   const gapCount = clusters.length - 1;
   const gapRatioEach = gapCount > 0 ? Math.min(0.07, 0.32 / gapCount) : 0;
@@ -352,7 +406,35 @@ export function buildAdaptiveTimeScale(events: readonly TestSheetTimelineEvent[]
     return 0.5;
   };
 
-  // Generate adaptive ticks per cluster
+  const mapRatioToTs = (ratio: number): number => {
+    const clamped = Math.max(-0.15, Math.min(1.15, ratio));
+    const first = clusters[0]!;
+    const last = clusters[clusters.length - 1]!;
+    if (clamped <= first.r0) {
+      const refSpan = Math.max(first.span, 30 * 60_000);
+      return first.startTs + ((clamped - first.r0) / Math.max(0.1, first.r1 - first.r0)) * refSpan;
+    }
+    if (clamped >= last.r1) {
+      const refSpan = Math.max(last.span, 30 * 60_000);
+      return last.endTs + ((clamped - last.r1) / Math.max(0.1, last.r1 - last.r0)) * refSpan;
+    }
+    for (let i = 0; i < clusters.length; i += 1) {
+      const c = clusters[i]!;
+      if (clamped >= c.r0 && clamped <= c.r1) {
+        if (c.span <= 0) return c.startTs;
+        return c.startTs + ((clamped - c.r0) / (c.r1 - c.r0)) * c.span;
+      }
+      if (i < clusters.length - 1) {
+        const g = gaps[i]!;
+        if (clamped > g.startRatio && clamped < g.endRatio) {
+          return g.fromTs + ((clamped - g.startRatio) / (g.endRatio - g.startRatio)) * g.durationMs;
+        }
+      }
+    }
+    return minTs;
+  };
+
+  // Generate day-aligned ticks for multi-day clusters, or adaptive sub-day ticks within a single day
   const ticks: TestSheetTimelineTick[] = [];
   for (const c of clusters) {
     const widthFrac = c.r1 - c.r0;
@@ -363,6 +445,27 @@ export function buildAdaptiveTimeScale(events: readonly TestSheetTimelineEvent[]
         ratio: (c.r0 + c.r1) / 2,
         label: formatAdaptiveTick(c.startTs, 0, true),
       });
+      continue;
+    }
+    if (!sameCalendarDay(c.startTs, c.endTs - 1)) {
+      const totalDays = Math.max(1, Math.round(c.span / 86_400_000));
+      const maxTicks = widthFrac >= 0.55 ? 6 : 3;
+      const dayStep = Math.max(1, Math.ceil(totalDays / maxTicks));
+      for (let d = 0; d <= totalDays; d += dayStep) {
+        const ts = Math.min(c.endTs, c.startTs + d * 86_400_000);
+        ticks.push({
+          ts,
+          ratio: mapTsToRatio(ts),
+          label: formatAdaptiveTick(ts, c.span, true),
+        });
+      }
+      if (totalDays % dayStep !== 0) {
+        ticks.push({
+          ts: c.endTs,
+          ratio: mapTsToRatio(c.endTs),
+          label: formatAdaptiveTick(c.endTs - 1, c.span, true),
+        });
+      }
       continue;
     }
     const tickSteps = widthFrac >= 0.55 ? 4 : widthFrac >= 0.25 ? 2 : 1;
@@ -383,6 +486,7 @@ export function buildAdaptiveTimeScale(events: readonly TestSheetTimelineEvent[]
     ticks,
     contextDateLabel,
     mapTsToRatio,
+    mapRatioToTs,
   };
 }
 
