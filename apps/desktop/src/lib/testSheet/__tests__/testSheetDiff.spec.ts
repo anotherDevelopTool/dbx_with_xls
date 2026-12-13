@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeTestSheetSectionDiff } from "@/lib/testSheet/testSheetDiff";
+import { buildDisplayedRowsForDiff, computeTestSheetSectionDiff } from "@/lib/testSheet/testSheetDiff";
 
 describe("computeTestSheetSectionDiff", () => {
   it("matches rows by primary key and reports added, modified, removed, and unchanged", () => {
@@ -82,5 +82,37 @@ describe("computeTestSheetSectionDiff", () => {
     expect(diff.matchMode).toBe("row-index");
     expect(diff.unchangedCount).toBe(1);
     expect(diff.modifiedCount).toBe(1);
+  });
+
+  it("builds current displayed rows from workingRows + dirtyRows - deletedRows + newRows for diffing against latest DB", () => {
+    const displayed = buildDisplayedRowsForDiff({
+      workingRows: [
+        [1, "Alice"],
+        [2, "Bob"],
+      ],
+      dirtyRows: { 0: { 1: "Alice-Edited" } },
+      deletedRows: [1],
+      newRows: [[3, "Charlie"]],
+    });
+
+    expect(displayed).toEqual([
+      [1, "Alice-Edited"],
+      [3, "Charlie"],
+    ]);
+
+    const diff = computeTestSheetSectionDiff({
+      baselineColumns: ["id", "name"],
+      baselineRows: displayed,
+      latestColumns: ["id", "name"],
+      latestRows: [
+        [1, "Alice-Edited"],
+        [2, "Bob"],
+      ],
+      keyColumns: ["id"],
+    });
+
+    expect(diff.unchangedCount).toBe(1);
+    expect(diff.addedCount).toBe(1); // id=2 exists in latest DB but deleted in Sheet
+    expect(diff.removedCount).toBe(1); // id=3 exists in Sheet draft but not in DB yet
   });
 });

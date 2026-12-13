@@ -14981,6 +14981,7 @@ export default withEnglishFallback({
     chartAdjustSliderTooltip: "按小时刻度滑动相对调整时间（共 24 小时范围：-12h ~ +12h），松手即生效",
     chartAdjustFitAxis: "重适时间轴",
     chartAdjustFitAxisTooltip: "调整时间时坐标轴默认锁定不动以观察相对变化；点击可重新适配当前时间范围",
+    reDiffSection: "重新对比",
     columnsSearchPlaceholder: "筛选列名…",
     columnsPresetAll: "全部",
     columnsPresetOnlyPk: "仅主键",

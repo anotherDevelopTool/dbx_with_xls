@@ -120,9 +120,9 @@ function startResizeHeight(startEvent: PointerEvent) {
           </DropdownMenuContent>
         </DropdownMenu>
 
-        <Button variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px]" @click="testSheetStore.refreshBaseline(sessionId, section.id)">
+        <Button variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px]" @click="testSheetStore.diffSession(sessionId, section.id)">
           <RefreshCw class="h-3 w-3" />
-          {{ t("testSheet.refreshSectionBaseline") }}
+          {{ t("testSheet.reDiffSection") }}
         </Button>
       </div>
     </div>

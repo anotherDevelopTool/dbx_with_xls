@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowLeft, BookmarkCheck, ChevronsDownUp, ChevronsUpDown, Clock, DatabaseZap, FileSpreadsheet, GitCompareArrows, Loader2, Palette, RotateCw, Tag, Upload } from "@lucide/vue";
+import { ArrowLeft, ChevronsDownUp, ChevronsUpDown, Clock, DatabaseZap, FileSpreadsheet, GitCompareArrows, Loader2, Palette, RotateCw, Tag, Upload } from "@lucide/vue";
 import ExcelActionIcon from "@/components/icons/ExcelActionIcon.vue";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -146,16 +146,6 @@ async function handleDiff() {
   if (!session.value) return;
   try {
     await testSheetStore.diffSession(session.value.id);
-  } catch (err) {
-    toast(err instanceof Error ? err.message : String(err), 5000);
-  }
-}
-
-async function handleRefreshBaseline() {
-  if (!session.value) return;
-  try {
-    await testSheetStore.refreshBaseline(session.value.id);
-    toast(t("testSheet.baselineRefreshed"), 2500);
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), 5000);
   }
@@ -364,31 +354,18 @@ async function handleReadFromExcelCom() {
                   <GitCompareArrows v-else class="h-4 w-4" />
                   <span class="leading-none">{{ t("testSheet.ribbonDiffDb") }}</span>
                 </button>
-                <div class="flex flex-col gap-0.5">
-                  <button
-                    type="button"
-                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted disabled:opacity-40 transition-colors"
-                    :title="t('testSheet.refreshBaselineTooltip')"
-                    :aria-label="t('testSheet.refreshBaseline')"
-                    :disabled="session.isDiffing || session.isExporting"
-                    @click="handleRefreshBaseline"
-                  >
-                    <BookmarkCheck class="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                    <span>{{ t("testSheet.ribbonRefreshBaseline") }}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted disabled:opacity-40 transition-colors"
-                    :title="t('testSheet.reExportTooltip')"
-                    :aria-label="t('testSheet.reExport')"
-                    :disabled="session.isExporting"
-                    @click="handleReExport"
-                  >
-                    <Loader2 v-if="session.isExporting" class="h-3.5 w-3.5 animate-spin text-blue-600" />
-                    <RotateCw v-else class="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                    <span>{{ t("testSheet.ribbonReExport") }}</span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  class="flex h-12 min-w-[48px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-40 dark:text-blue-300 dark:hover:bg-blue-950/40 transition-colors"
+                  :title="t('testSheet.reExportTooltip')"
+                  :aria-label="t('testSheet.reExport')"
+                  :disabled="session.isExporting"
+                  @click="handleReExport"
+                >
+                  <Loader2 v-if="session.isExporting" class="h-4 w-4 animate-spin" />
+                  <RotateCw v-else class="h-4 w-4" />
+                  <span class="leading-none">{{ t("testSheet.ribbonReExport") }}</span>
+                </button>
               </div>
               <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
                 {{ t("testSheet.ribbonGroupCompareRefresh") }}

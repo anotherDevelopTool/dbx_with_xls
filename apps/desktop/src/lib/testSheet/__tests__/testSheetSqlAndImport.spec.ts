@@ -159,13 +159,13 @@ describe("Test Sheet SQL, Store, Import ordering, and Baseline Refresh", () => {
       [11, "Branch", "Osaka"],
     ]);
 
-    // Diff compares original Export baseline ("Alice") vs latest DB ("Alice-DB")
+    // Diff compares current displayed Sheet data ("Alice-Edited") vs latest DB ("Alice-DB")
     await testSheetStore.diffSession(session!.id);
     expect(session!.viewMode).toBe("diff");
     expect(usersSec.diff?.modifiedCount).toBe(1);
     expect(usersSec.diff?.rows[0]?.changes.name).toEqual({
       column: "name",
-      oldValue: "Alice",
+      oldValue: "Alice-Edited",
       newValue: "Alice-DB",
     });
 

@@ -15025,6 +15025,7 @@ export default {
     chartAdjustSliderTooltip: "Slide in 1-hour steps across a 24-hour range (-12h to +12h); release to apply",
     chartAdjustFitAxis: "Fit Axis",
     chartAdjustFitAxisTooltip: "The time axis stays locked during adjustments so relative shifts remain visible; click to re-fit to current timestamps",
+    reDiffSection: "Re-diff",
     columnsSearchPlaceholder: "Filter columns…",
     columnsPresetAll: "All",
     columnsPresetOnlyPk: "Only PK",

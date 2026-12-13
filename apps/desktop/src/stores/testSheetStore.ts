@@ -30,7 +30,7 @@ import { queryTimeoutSecsForConnection } from "@/lib/sql/queryTimeout";
 import { effectiveQueryResultMaxRows } from "@/lib/dataGrid/queryResultRowLimit";
 import { connectionQueryExecutionSchema, connectionUsesDatabaseObjectTreeMode, effectiveDatabaseTypeForConnection, metadataSchemaForConnection } from "@/lib/database/jdbcDialect";
 import { uuid } from "@/lib/common/utils";
-import { cellsEqual, computeTestSheetSectionDiff } from "@/lib/testSheet/testSheetDiff";
+import { buildDisplayedRowsForDiff, cellsEqual, computeTestSheetSectionDiff } from "@/lib/testSheet/testSheetDiff";
 import { applyDateDeltaToCell, type DateTimeDelta } from "@/lib/testSheet/testSheetDate";
 import { executeTestSheetFullSyncPlan, executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount } from "@/lib/testSheet/testSheetImport";
 import { getSectionPrimaryKeyColumnIndexes, getSectionVisibleColumnIndexes, mergeTestSheetCellStyle, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle, resolveSectionVisualRow } from "@/lib/testSheet/testSheetSelection";
@@ -775,7 +775,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     if (section.diff && !section.diff.error) {
       section.diff = computeTestSheetSectionDiff({
         baselineColumns: section.columns,
-        baselineRows: section.baselineRows,
+        baselineRows: buildDisplayedRowsForDiff(section),
         latestColumns: section.diff.latestColumns,
         latestRows: section.diff.latestRows,
         hiddenColumnIndexes: section.hiddenColumnIndexes,
@@ -1666,7 +1666,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     await exportFromQueryTab(session.sourceTabId, undefined, normalized);
   }
 
-  async function diffSession(sessionId: string): Promise<TestSheetSession | null> {
+  async function diffSession(sessionId: string, sectionId?: string): Promise<TestSheetSession | null> {
     const session = sessions.value[sessionId];
     if (!session || session.isDiffing) return null;
 
@@ -1675,14 +1675,16 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     const settingsStore = useSettingsStore();
     const conn = connectionStore.getConfig(session.connectionId);
     const timeoutSecs = queryTimeoutSecsForConnection(conn, settingsStore.editorSettings.globalQueryTimeoutSecs);
-    const maxRows = effectiveQueryResultMaxRows(settingsStore.editorSettings.queryResultMaxRowsEnabled, settingsStore.editorSettings.queryResultMaxRows);
+    const targets = sectionId ? session.sections.filter((sec) => sec.id === sectionId) : session.sections;
 
     queryStore.activateTestSheetTab(sessionId);
     session.isDiffing = true;
     try {
-      for (const section of session.sections) {
+      for (const section of targets) {
         try {
-          const latestResult = await executeSingleStatement(session.connectionId, session.database, section.executedSql || section.sql, session.schema, session.catalog, timeoutSecs, maxRows);
+          const page = Math.max(1, section.page ?? 1);
+          const pageSize = normalizeTestSheetPageSize(section.pageSize ?? session.pageSize);
+          const { result: latestResult } = await fetchPaginatedStatementPage(session.connectionId, session.database, section.executedSql || section.sql, session.databaseType, session.schema, session.catalog, page, pageSize, timeoutSecs, section.totalRows);
           if (latestResult.execution_error) {
             section.diff = {
               computedAt: Date.now(),
@@ -1701,7 +1703,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
           }
           section.diff = computeTestSheetSectionDiff({
             baselineColumns: section.columns,
-            baselineRows: section.baselineRows,
+            baselineRows: buildDisplayedRowsForDiff(section),
             latestColumns: latestResult.columns,
             latestRows: latestResult.rows as CellValue[][],
             hiddenColumnIndexes: section.hiddenColumnIndexes,

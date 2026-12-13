@@ -1,5 +1,31 @@
 import type { CellValue } from "@/lib/dataGrid/cellValue";
-import type { TestSheetDiffCellChange, TestSheetDiffMatchMode, TestSheetDiffRow, TestSheetSectionDiff } from "@/types/testSheet";
+import type { TestSheetDiffCellChange, TestSheetDiffMatchMode, TestSheetDiffRow, TestSheetSection, TestSheetSectionDiff } from "@/types/testSheet";
+
+/**
+ * Builds the effective rows currently displayed in Test Sheet for a section
+ * (workingRows minus deletedRows, with dirtyRows cell edits applied, plus newRows).
+ */
+export function buildDisplayedRowsForDiff(section: Pick<TestSheetSection, "workingRows" | "dirtyRows" | "deletedRows" | "newRows">): CellValue[][] {
+  const deleted = new Set(section.deletedRows);
+  const rows: CellValue[][] = [];
+
+  for (let r = 0; r < section.workingRows.length; r += 1) {
+    if (deleted.has(r)) continue;
+    const base = section.workingRows[r] ?? [];
+    const dirty = section.dirtyRows[r];
+    if (!dirty) {
+      rows.push([...base]);
+    } else {
+      rows.push(base.map((val, c) => (Object.prototype.hasOwnProperty.call(dirty, c) ? (dirty[c] ?? null) : val)));
+    }
+  }
+
+  for (const newRow of section.newRows) {
+    rows.push([...newRow]);
+  }
+
+  return rows;
+}
 
 export interface ComputeTestSheetDiffOptions {
   baselineColumns: string[];
