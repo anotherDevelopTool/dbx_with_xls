@@ -6512,6 +6512,67 @@ pub async fn execute_schema_diff_deploy(
 /// For SQLite and SQL Server, uses a transaction on the driver's shared connection.
 /// Agent drivers must provide the same rollbackable transaction contract.
 /// Backends without a verified rollbackable path are rejected instead of being
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransactionExecutionProgress {
+    pub execution_id: String,
+    pub status: String,
+    pub completed_steps: usize,
+    pub total_steps: usize,
+    pub affected_rows: u64,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct TransactionExecutionControl {
+    pub execution_id: String,
+    pub cancel_token: CancellationToken,
+    pub start: std::time::Instant,
+    pub on_progress: Arc<dyn Fn(TransactionExecutionProgress) + Send + Sync>,
+}
+
+impl TransactionExecutionControl {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled()
+    }
+
+    pub fn emit_running(&self, completed_steps: usize, total_steps: usize, affected_rows: u64) {
+        let stride = (total_steps / 80).max(1);
+        if completed_steps == total_steps || completed_steps == 1 || completed_steps % stride == 0 {
+            (self.on_progress)(TransactionExecutionProgress {
+                execution_id: self.execution_id.clone(),
+                status: "running".to_string(),
+                completed_steps,
+                total_steps,
+                affected_rows,
+                elapsed_ms: self.start.elapsed().as_millis() as u64,
+                message: None,
+            });
+        }
+    }
+
+    pub fn emit_terminal(
+        &self,
+        status: &str,
+        completed_steps: usize,
+        total_steps: usize,
+        affected_rows: u64,
+        message: Option<String>,
+    ) {
+        (self.on_progress)(TransactionExecutionProgress {
+            execution_id: self.execution_id.clone(),
+            status: status.to_string(),
+            completed_steps,
+            total_steps,
+            affected_rows,
+            elapsed_ms: self.start.elapsed().as_millis() as u64,
+            message,
+        });
+    }
+}
+
 /// silently executed one statement at a time in auto-commit mode.
 pub async fn execute_statements_in_transaction(
     state: &AppState,
@@ -6521,10 +6582,45 @@ pub async fn execute_statements_in_transaction(
     schema: Option<&str>,
     catalog: Option<&str>,
 ) -> Result<db::QueryResult, String> {
-    let result =
-        execute_statements_in_transaction_typed(state, connection_id, database, statements, schema, catalog, None)
-            .await
-            .map_err(QueryExecutionError::into_legacy_string)?;
+    execute_statements_in_transaction_with_control(state, connection_id, database, statements, schema, catalog, None)
+        .await
+}
+
+pub async fn execute_statements_in_transaction_with_control(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    statements: &[String],
+    schema: Option<&str>,
+    catalog: Option<&str>,
+    ctrl: Option<TransactionExecutionControl>,
+) -> Result<db::QueryResult, String> {
+    let total_steps = statements.len();
+    if let Some(control) = ctrl.as_ref() {
+        control.emit_running(0, total_steps, 0);
+    }
+    let result = execute_statements_in_transaction_typed_with_control(
+        state,
+        connection_id,
+        database,
+        statements,
+        schema,
+        catalog,
+        None,
+        ctrl.clone(),
+    )
+    .await
+    .map_err(QueryExecutionError::into_legacy_string);
+    if let Some(control) = ctrl.as_ref() {
+        match &result {
+            Ok(res) => control.emit_terminal("completed", total_steps, total_steps, res.affected_rows, None),
+            Err(err) if control.is_cancelled() => {
+                control.emit_terminal("cancelled", 0, total_steps, 0, Some(err.clone()))
+            }
+            Err(err) => control.emit_terminal("error", 0, total_steps, 0, Some(err.clone())),
+        }
+    }
+    let result = result?;
     let db_type = connection_database_type(state, connection_id).await;
     crate::object_cache::invalidate_for_statements(&state.storage, connection_id, statements, db_type).await;
     Ok(result)
@@ -6540,6 +6636,29 @@ pub async fn execute_statements_in_transaction_typed(
     catalog: Option<&str>,
     timeout_secs: Option<u64>,
 ) -> Result<db::QueryResult, QueryExecutionError> {
+    execute_statements_in_transaction_typed_with_control(
+        state,
+        connection_id,
+        database,
+        statements,
+        schema,
+        catalog,
+        timeout_secs,
+        None,
+    )
+    .await
+}
+
+pub async fn execute_statements_in_transaction_typed_with_control(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    statements: &[String],
+    schema: Option<&str>,
+    catalog: Option<&str>,
+    timeout_secs: Option<u64>,
+    ctrl: Option<TransactionExecutionControl>,
+) -> Result<db::QueryResult, QueryExecutionError> {
     let sql_ctx = statements.first().map(|s| s.as_str()).unwrap_or("");
     let pool_database = query_pool_database(database, catalog);
     let pool_key = state
@@ -6547,7 +6666,7 @@ pub async fn execute_statements_in_transaction_typed(
         .await
         .map_err(|e| query_error_with_omitted_sql_context(&e, sql_ctx))?;
 
-    execute_statements_in_transaction_on_pool_typed(
+    execute_statements_in_transaction_on_pool_typed_with_control(
         state,
         &pool_key,
         connection_id,
@@ -6556,6 +6675,7 @@ pub async fn execute_statements_in_transaction_typed(
         schema,
         catalog,
         timeout_secs,
+        ctrl,
     )
     .await
 }
@@ -6596,6 +6716,31 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
     catalog: Option<&str>,
     timeout_secs: Option<u64>,
 ) -> Result<db::QueryResult, QueryExecutionError> {
+    execute_statements_in_transaction_on_pool_typed_with_control(
+        state,
+        pool_key,
+        connection_id,
+        database,
+        statements,
+        schema,
+        catalog,
+        timeout_secs,
+        None,
+    )
+    .await
+}
+
+pub async fn execute_statements_in_transaction_on_pool_typed_with_control(
+    state: &AppState,
+    pool_key: &str,
+    connection_id: &str,
+    database: &str,
+    statements: &[String],
+    schema: Option<&str>,
+    catalog: Option<&str>,
+    timeout_secs: Option<u64>,
+    ctrl: Option<TransactionExecutionControl>,
+) -> Result<db::QueryResult, QueryExecutionError> {
     let db_type = connection_database_type(state, connection_id).await;
 
     // Read-only check: intercept all transaction paths before dispatching
@@ -6623,7 +6768,17 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
     let result = match path {
         Some(BatchTransactionPath::Pg(pool)) => {
             let cancel_context = state.get_postgres_cancel_context(pool_key).await;
-            exec_tx_pg_inner(pool, db_type, statements, schema, start, operation_budget.clone(), cancel_context).await
+            exec_tx_pg_inner(
+                pool,
+                db_type,
+                statements,
+                schema,
+                start,
+                operation_budget.clone(),
+                cancel_context,
+                ctrl.as_ref(),
+            )
+            .await
         }
         Some(BatchTransactionPath::Mysql(pool)) => exec_tx_mysql_inner(
             state,
@@ -6635,11 +6790,12 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
             mysql_catalog_dialect,
             catalog,
             database,
+            ctrl.as_ref(),
         )
         .await
         .map_err(Into::into),
         Some(BatchTransactionPath::Sqlite(pool)) => {
-            exec_tx_sqlite_inner(pool, statements, start, &operation_budget).await.map_err(Into::into)
+            exec_tx_sqlite_inner(pool, statements, start, &operation_budget, ctrl.clone()).await.map_err(Into::into)
         }
         Some(BatchTransactionPath::Agent(client)) => {
             let result = exec_tx_agent_inner(
@@ -6755,6 +6911,7 @@ async fn exec_tx_pg_inner(
     start: std::time::Instant,
     budget: DbOperationBudget,
     cancel_context: Option<db::postgres::PostgresCancelContext>,
+    ctrl: Option<&TransactionExecutionControl>,
 ) -> Result<db::QueryResult, QueryExecutionError> {
     let mut client = db::postgres::checkout_postgres_client(&pool, None, budget.checkout_timeout)
         .await
@@ -6770,7 +6927,7 @@ async fn exec_tx_pg_inner(
         .await
         .map_err(|e| format!("SET search_path failed: {}", e))?;
     }
-    let tx_result = exec_tx_pg_statements(&mut client, statements, &budget, cancel_context).await;
+    let tx_result = exec_tx_pg_statements(&mut client, statements, &budget, cancel_context, ctrl).await;
 
     // GaussDB/openGauss reject PostgreSQL's RESET search_path syntax.
     let reset_result = if had_schema {
@@ -6817,7 +6974,9 @@ async fn exec_tx_pg_statements(
     statements: &[String],
     budget: &DbOperationBudget,
     cancel_context: Option<db::postgres::PostgresCancelContext>,
+    ctrl: Option<&TransactionExecutionControl>,
 ) -> Result<u64, QueryExecutionError> {
+    let total_steps = statements.len();
     let statements =
         statements.iter().map(|sql| db::postgres::encode_postgres_sql(client, sql)).collect::<Result<Vec<_>, _>>()?;
     let tx = tokio::time::timeout(budget.recycle_timeout, client.transaction())
@@ -6828,6 +6987,9 @@ async fn exec_tx_pg_statements(
         .map_err(|e| format!("Failed to begin transaction: {}", e))?;
     let mut total_affected: u64 = 0;
     for (i, sql) in statements.iter().enumerate() {
+        if ctrl.is_some_and(TransactionExecutionControl::is_cancelled) {
+            return Err("Transaction cancelled by user.".to_string().into());
+        }
         let pg_cancel_token = tx.client().cancel_token();
         let mut is_server_error = false;
         let affected = db::postgres::wait_postgres_operation(
@@ -6845,6 +7007,9 @@ async fn exec_tx_pg_statements(
         .await
         .map_err(|e| postgres_transaction_statement_error(i + 1, &e, sql, is_server_error))?;
         total_affected += affected;
+        if let Some(control) = ctrl {
+            control.emit_running(i + 1, total_steps, total_affected);
+        }
     }
     tokio::time::timeout(budget.cleanup_timeout, tx.commit())
         .await
@@ -6863,6 +7028,7 @@ async fn exec_tx_mysql_inner(
     catalog_dialect: Option<db::mysql::MySqlCatalogDialect>,
     catalog: Option<&str>,
     database: &str,
+    ctrl: Option<&TransactionExecutionControl>,
 ) -> Result<db::QueryResult, String> {
     let mut conn = db::mysql::get_conn_with_health_check_with_timeout(&pool, budget.checkout_timeout).await?;
     apply_oceanbase_mysql_session_timeout(state, pool_key, &mut conn, budget.query_timeout).await?;
@@ -6875,9 +7041,20 @@ async fn exec_tx_mysql_inner(
     )
     .await?;
     let mut total_affected: u64 = 0;
+    let total_steps = statements.len();
     for (i, sql) in statements.iter().enumerate() {
+        if ctrl.is_some_and(TransactionExecutionControl::is_cancelled) {
+            let _ =
+                mysql_query_drop_with_timeout(&mut conn, "ROLLBACK", budget.cleanup_timeout, "ROLLBACK failed").await;
+            return Err("Transaction cancelled by user.".to_string());
+        }
         match mysql_query_iter_with_timeout(&mut conn, sql, budget.query_timeout).await {
-            Ok(affected) => total_affected += affected,
+            Ok(affected) => {
+                total_affected += affected;
+                if let Some(control) = ctrl {
+                    control.emit_running(i + 1, total_steps, total_affected);
+                }
+            }
             Err(e) => {
                 let _ = mysql_query_drop_with_timeout(&mut conn, "ROLLBACK", budget.cleanup_timeout, "ROLLBACK failed")
                     .await;
@@ -6939,11 +7116,12 @@ async fn exec_tx_sqlite_inner(
     statements: &[String],
     start: std::time::Instant,
     budget: &DbOperationBudget,
+    ctrl: Option<TransactionExecutionControl>,
 ) -> Result<db::QueryResult, String> {
     let statements = statements.to_vec();
     let query_timeout = budget.query_timeout;
     if let Some(worker) = pool.worker() {
-        return exec_tx_sqlite_worker_inner(worker, statements, start, query_timeout).await;
+        return exec_tx_sqlite_worker_inner(worker, statements, start, query_timeout, ctrl).await;
     }
     tokio::task::spawn_blocking(move || {
         pool.with_connection(|conn| {
@@ -7002,8 +7180,13 @@ async fn exec_tx_sqlite_inner(
             let mut timeout_error: Option<String> = None;
             let mut statement_error: Option<String> = None;
             let mut total_affected: u64 = 0;
+            let total_steps = statements.len();
             let result = (|| {
                 for (i, sql) in statements.iter().enumerate() {
+                    if ctrl.as_ref().is_some_and(TransactionExecutionControl::is_cancelled) {
+                        statement_error = Some("Transaction cancelled by user.".to_string());
+                        return Err(());
+                    }
                     // Defense in depth: the boundary check still runs (it also
                     // guarantees we never COMMIT past the budget even if the
                     // watchdog was not armed because the timeout is None).
@@ -7014,7 +7197,12 @@ async fn exec_tx_sqlite_inner(
                         }
                     }
                     match conn.execute_batch(sql) {
-                        Ok(_) => total_affected += conn.changes(),
+                        Ok(_) => {
+                            total_affected += conn.changes();
+                            if let Some(control) = ctrl.as_ref() {
+                                control.emit_running(i + 1, total_steps, total_affected);
+                            }
+                        }
                         Err(e) => {
                             // The watchdog interrupt aborts the statement with
                             // SQLITE_INTERRUPT; surface it as a query timeout
@@ -7123,6 +7311,7 @@ async fn exec_tx_sqlite_worker_inner(
     statements: Vec<String>,
     start: std::time::Instant,
     query_timeout: Option<Duration>,
+    ctrl: Option<TransactionExecutionControl>,
 ) -> Result<db::QueryResult, String> {
     // Detached like the local spawn_blocking path, so a dropped caller cannot leave the
     // worker connection inside an open transaction. One session keeps other requests out.
@@ -7139,7 +7328,11 @@ async fn exec_tx_sqlite_worker_inner(
         };
         let outcome: Result<db::QueryResult, String> = async {
             let mut total_affected = 0;
+            let total_steps = statements.len();
             for (i, sql) in statements.iter().enumerate() {
+                if ctrl.as_ref().is_some_and(TransactionExecutionControl::is_cancelled) {
+                    return Err("Transaction cancelled by user.".to_string());
+                }
                 within_budget()?;
                 total_affected += session
                     .query(sql, None)
@@ -7148,6 +7341,9 @@ async fn exec_tx_sqlite_worker_inner(
                         query_error_with_omitted_sql_context(&format!("Statement {} failed: {}", i + 1, e), sql)
                     })?
                     .affected_rows;
+                if let Some(control) = ctrl.as_ref() {
+                    control.emit_running(i + 1, total_steps, total_affected);
+                }
             }
             within_budget()?;
             let committed = session.query("COMMIT", None).await.map_err(|e| format!("COMMIT failed: {e}"))?;
@@ -7278,6 +7474,18 @@ pub async fn execute_upsert_in_transaction(
     schema: Option<&str>,
     catalog: Option<&str>,
 ) -> Result<db::QueryResult, String> {
+    execute_upsert_in_transaction_with_control(state, connection_id, database, steps, schema, catalog, None).await
+}
+
+pub async fn execute_upsert_in_transaction_with_control(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    steps: &[crate::data_grid_sql::DataGridUpsertStep],
+    schema: Option<&str>,
+    catalog: Option<&str>,
+    ctrl: Option<TransactionExecutionControl>,
+) -> Result<db::QueryResult, String> {
     if steps.is_empty() {
         return Ok(empty_query_result(0));
     }
@@ -7296,6 +7504,11 @@ pub async fn execute_upsert_in_transaction(
     let db_type = connection_database_type(state, connection_id).await;
     check_read_only_for_connection_multi(state, &pool_key, &all_sqls).await?;
 
+    let total_steps = steps.len();
+    if let Some(control) = ctrl.as_ref() {
+        control.emit_running(0, total_steps, 0);
+    }
+
     let start = std::time::Instant::now();
     let mysql_catalog_dialect = connection_mysql_catalog_dialect(state, connection_id).await;
     let operation_budget = configured_operation_budget_for_pool_key(state, &pool_key).await;
@@ -7304,7 +7517,8 @@ pub async fn execute_upsert_in_transaction(
     let result = match path {
         Some(BatchTransactionPath::Pg(pool)) => {
             let cancel_context = state.get_postgres_cancel_context(pool_key.as_str()).await;
-            exec_upsert_tx_pg(pool, db_type, steps, schema, start, operation_budget, cancel_context).await
+            exec_upsert_tx_pg(pool, db_type, steps, schema, start, operation_budget, cancel_context, ctrl.as_ref())
+                .await
         }
         Some(BatchTransactionPath::Mysql(pool)) => {
             exec_upsert_tx_mysql(
@@ -7317,10 +7531,13 @@ pub async fn execute_upsert_in_transaction(
                 mysql_catalog_dialect,
                 catalog,
                 database,
+                ctrl.as_ref(),
             )
             .await
         }
-        Some(BatchTransactionPath::Sqlite(pool)) => exec_upsert_tx_sqlite(pool, steps, start, &operation_budget).await,
+        Some(BatchTransactionPath::Sqlite(pool)) => {
+            exec_upsert_tx_sqlite(pool, steps, start, &operation_budget, ctrl.clone()).await
+        }
         Some(BatchTransactionPath::Explicit) => {
             let mysql_dialect = connection_mysql_query_dialect(state, connection_id).await;
             exec_upsert_tx_explicit(state, &pool_key, mysql_dialect, Some(database), steps, schema, start).await
@@ -7333,6 +7550,16 @@ pub async fn execute_upsert_in_transaction(
         }
         None => Err("Connection not found for transaction".to_string()),
     };
+
+    if let Some(control) = ctrl.as_ref() {
+        match &result {
+            Ok(res) => control.emit_terminal("completed", total_steps, total_steps, res.affected_rows, None),
+            Err(err) if control.is_cancelled() => {
+                control.emit_terminal("cancelled", 0, total_steps, 0, Some(err.clone()))
+            }
+            Err(err) => control.emit_terminal("error", 0, total_steps, 0, Some(err.clone())),
+        }
+    }
 
     if let Err(err) = result.as_ref() {
         discard_pool_after_error(state, &pool_key, db_type, err).await;
@@ -7351,6 +7578,7 @@ async fn exec_upsert_tx_pg(
     start: std::time::Instant,
     budget: DbOperationBudget,
     cancel_context: Option<db::postgres::PostgresCancelContext>,
+    ctrl: Option<&TransactionExecutionControl>,
 ) -> Result<db::QueryResult, String> {
     let mut client = db::postgres::checkout_postgres_client(&pool, None, budget.checkout_timeout)
         .await
@@ -7389,8 +7617,12 @@ async fn exec_upsert_tx_pg(
             .map_err(|_| "Failed to begin transaction: timed out".to_string())?
             .map_err(|e| format!("Failed to begin transaction: {e}"))?;
         let mut total_affected: u64 = 0;
+        let total_steps = encoded_steps.len();
 
         for (i, (primary_sql, exists_sql, insert_sql)) in encoded_steps.iter().enumerate() {
+            if ctrl.is_some_and(TransactionExecutionControl::is_cancelled) {
+                return Err("Transaction cancelled by user.".to_string());
+            }
             let mut handled = false;
             if let Some(encoded) = primary_sql.as_deref() {
                 let mut is_server_error = false;
@@ -7445,6 +7677,9 @@ async fn exec_upsert_tx_pg(
                     }
                 }
             }
+            if let Some(control) = ctrl {
+                control.emit_running(i + 1, total_steps, total_affected);
+            }
         }
         tokio::time::timeout(budget.cleanup_timeout, tx.commit())
             .await
@@ -7478,6 +7713,7 @@ async fn exec_upsert_tx_mysql(
     catalog_dialect: Option<db::mysql::MySqlCatalogDialect>,
     catalog: Option<&str>,
     database: &str,
+    ctrl: Option<&TransactionExecutionControl>,
 ) -> Result<db::QueryResult, String> {
     let mut conn = db::mysql::get_conn_with_health_check_with_timeout(&pool, budget.checkout_timeout).await?;
     apply_oceanbase_mysql_session_timeout(state, pool_key, &mut conn, budget.query_timeout).await?;
@@ -7491,7 +7727,13 @@ async fn exec_upsert_tx_mysql(
     .await?;
 
     let mut total_affected: u64 = 0;
+    let total_steps = steps.len();
     for (i, step) in steps.iter().enumerate() {
+        if ctrl.is_some_and(TransactionExecutionControl::is_cancelled) {
+            let _ =
+                mysql_query_drop_with_timeout(&mut conn, "ROLLBACK", budget.cleanup_timeout, "ROLLBACK failed").await;
+            return Err("Transaction cancelled by user.".to_string());
+        }
         let mut handled = false;
         if let Some(primary_sql) = step.primary_sql.as_deref() {
             match mysql_query_iter_with_timeout(&mut conn, primary_sql, budget.query_timeout).await {
@@ -7561,6 +7803,9 @@ async fn exec_upsert_tx_mysql(
                 }
             }
         }
+        if let Some(control) = ctrl {
+            control.emit_running(i + 1, total_steps, total_affected);
+        }
     }
     mysql_query_drop_with_timeout(&mut conn, "COMMIT", budget.cleanup_timeout, "COMMIT failed").await?;
     Ok(db::QueryResult { affected_rows: total_affected, ..empty_query_result(start.elapsed().as_millis()) })
@@ -7571,8 +7816,10 @@ async fn exec_upsert_tx_sqlite(
     steps: &[crate::data_grid_sql::DataGridUpsertStep],
     start: std::time::Instant,
     budget: &DbOperationBudget,
+    ctrl: Option<TransactionExecutionControl>,
 ) -> Result<db::QueryResult, String> {
     let steps = steps.to_vec();
+    let total_steps = steps.len();
     if let Some(worker) = pool.worker() {
         return tokio::spawn(async move {
             let mut session = worker.session().await;
@@ -7580,6 +7827,9 @@ async fn exec_upsert_tx_sqlite(
             let outcome: Result<db::QueryResult, String> = async {
                 let mut total_affected = 0u64;
                 for (i, step) in steps.iter().enumerate() {
+                    if ctrl.as_ref().is_some_and(TransactionExecutionControl::is_cancelled) {
+                        return Err("Transaction cancelled by user.".to_string());
+                    }
                     let mut handled = false;
                     if let Some(primary_sql) = step.primary_sql.as_deref() {
                         let affected = session
@@ -7625,6 +7875,9 @@ async fn exec_upsert_tx_sqlite(
                             }
                         }
                     }
+                    if let Some(control) = ctrl.as_ref() {
+                        control.emit_running(i + 1, total_steps, total_affected);
+                    }
                 }
                 let committed = session.query("COMMIT", None).await.map_err(|e| format!("COMMIT failed: {e}"))?;
                 Ok(db::QueryResult {
@@ -7650,6 +7903,9 @@ async fn exec_upsert_tx_sqlite(
             let mut total_affected: u64 = 0;
             let run = (|| -> Result<u64, String> {
                 for (i, step) in steps.iter().enumerate() {
+                    if ctrl.as_ref().is_some_and(TransactionExecutionControl::is_cancelled) {
+                        return Err("Transaction cancelled by user.".to_string());
+                    }
                     let mut handled = false;
                     if let Some(primary_sql) = step.primary_sql.as_deref() {
                         let clean = primary_sql.trim().trim_end_matches(';');
@@ -7694,6 +7950,9 @@ async fn exec_upsert_tx_sqlite(
                                 total_affected += affected;
                             }
                         }
+                    }
+                    if let Some(control) = ctrl.as_ref() {
+                        control.emit_running(i + 1, total_steps, total_affected);
                     }
                 }
                 Ok(total_affected)

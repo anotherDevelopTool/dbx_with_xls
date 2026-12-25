@@ -644,8 +644,47 @@ pub async fn execute_script(
     .await
 }
 
+fn tauri_tx_executions(
+) -> &'static tokio::sync::RwLock<std::collections::HashMap<String, tokio_util::sync::CancellationToken>> {
+    static TX_EXECUTIONS: std::sync::OnceLock<
+        tokio::sync::RwLock<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
+    > = std::sync::OnceLock::new();
+    TX_EXECUTIONS.get_or_init(|| tokio::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+async fn setup_tauri_tx_control(
+    app: &AppHandle,
+    execution_id: Option<&str>,
+) -> Option<(String, dbx_core::query::TransactionExecutionControl)> {
+    let exec_id = execution_id.map(str::trim).filter(|s| !s.is_empty())?.to_string();
+    let token = tokio_util::sync::CancellationToken::new();
+    tauri_tx_executions().write().await.insert(exec_id.clone(), token.clone());
+    let app_handle = app.clone();
+    let ctrl = dbx_core::query::TransactionExecutionControl {
+        execution_id: exec_id.clone(),
+        cancel_token: token,
+        start: Instant::now(),
+        on_progress: Arc::new(move |progress| {
+            let _ = app_handle.emit("tx_progress", progress);
+        }),
+    };
+    Some((exec_id, ctrl))
+}
+
+#[tauri::command]
+pub async fn cancel_tx_execution(execution_id: String) -> Result<bool, String> {
+    let executions = tauri_tx_executions().read().await;
+    if let Some(token) = executions.get(&execution_id) {
+        token.cancel();
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 #[tauri::command]
 pub async fn execute_in_transaction(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     connection_id: String,
     database: String,
@@ -653,6 +692,7 @@ pub async fn execute_in_transaction(
     schema: Option<String>,
     catalog: Option<String>,
     bound_statements: Option<Vec<db::BlobBoundStatement>>,
+    execution_id: Option<String>,
 ) -> Result<db::QueryResult, String> {
     if let Some(bound) = bound_statements.as_ref() {
         return dbx_core::query::execute_blob_bound_statements(
@@ -667,35 +707,57 @@ pub async fn execute_in_transaction(
         )
         .await;
     }
-    dbx_core::query::execute_statements_in_transaction(
+    let setup = setup_tauri_tx_control(&app, execution_id.as_deref()).await;
+    let (exec_id, ctrl) = match setup {
+        Some((id, c)) => (Some(id), Some(c)),
+        None => (None, None),
+    };
+    let result = dbx_core::query::execute_statements_in_transaction_with_control(
         &state,
         &connection_id,
         &database,
         &statements,
         schema.as_deref(),
         catalog.as_deref(),
+        ctrl,
     )
-    .await
+    .await;
+    if let Some(id) = exec_id {
+        tauri_tx_executions().write().await.remove(&id);
+    }
+    result
 }
 
 #[tauri::command]
 pub async fn execute_upsert_in_transaction(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     connection_id: String,
     database: String,
     steps: Vec<dbx_core::data_grid_sql::DataGridUpsertStep>,
     schema: Option<String>,
     catalog: Option<String>,
+    execution_id: Option<String>,
 ) -> Result<db::QueryResult, String> {
-    dbx_core::query::execute_upsert_in_transaction(
+    let setup = setup_tauri_tx_control(&app, execution_id.as_deref()).await;
+    let (exec_id, ctrl) = match setup {
+        Some((id, c)) => (Some(id), Some(c)),
+        None => (None, None),
+    };
+    let result = dbx_core::query::execute_upsert_in_transaction_with_control(
         &state,
         &connection_id,
         &database,
         &steps,
         schema.as_deref(),
         catalog.as_deref(),
+        ctrl,
     )
-    .await
+    .await;
+    if let Some(id) = exec_id {
+        tauri_tx_executions().write().await.remove(&id);
+    }
+    result
 }
 
 #[tauri::command]
@@ -1274,16 +1336,29 @@ pub fn analyze_editable_query_editability(sql: String) -> Result<dbx_core::sql_e
 pub fn prepare_data_grid_save(
     options: dbx_core::data_grid_sql::DataGridSaveStatementOptions,
     driver_profile: Option<String>,
+    batch_size: Option<usize>,
 ) -> Result<dbx_core::data_grid_sql::DataGridSavePreparation, String> {
-    Ok(dbx_core::data_grid_sql::prepare_data_grid_save_for_driver_profile(options, driver_profile.as_deref()))
+    Ok(match batch_size.filter(|&n| n >= 2) {
+        Some(n) => dbx_core::data_grid_sql::prepare_data_grid_save_batched(options, driver_profile.as_deref(), n),
+        None => dbx_core::data_grid_sql::prepare_data_grid_save_for_driver_profile(options, driver_profile.as_deref()),
+    })
 }
 
 #[tauri::command]
 pub fn prepare_data_grid_upsert_steps(
     options: dbx_core::data_grid_sql::DataGridSaveStatementOptions,
     driver_profile: Option<String>,
+    batch_size: Option<usize>,
 ) -> Result<dbx_core::data_grid_sql::DataGridUpsertPreparation, String> {
-    Ok(dbx_core::data_grid_sql::prepare_data_grid_upsert_steps_for_driver_profile(options, driver_profile.as_deref()))
+    Ok(match batch_size.filter(|&n| n >= 2) {
+        Some(n) => {
+            dbx_core::data_grid_sql::prepare_data_grid_upsert_steps_batched(options, driver_profile.as_deref(), n)
+        }
+        None => dbx_core::data_grid_sql::prepare_data_grid_upsert_steps_for_driver_profile(
+            options,
+            driver_profile.as_deref(),
+        ),
+    })
 }
 
 #[tauri::command]

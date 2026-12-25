@@ -5,7 +5,7 @@ import { useConnectionStore } from "@/stores/connectionStore";
 import { useQueryStore } from "@/stores/queryStore";
 import { useTestSheetStore } from "@/stores/testSheetStore";
 import { buildTestSheetImportPlan } from "@/lib/testSheet/testSheetImport";
-import { resolveNewRowsWithAutoPrimaryKeys } from "@/lib/testSheet/testSheetPkGenerator";
+import { resolveFullSyncRowsWithAutoPrimaryKeys, resolveNewRowsWithAutoPrimaryKeys } from "@/lib/testSheet/testSheetPkGenerator";
 import type { ConnectionConfig } from "@/types/database";
 import type { TestSheetSection } from "@/types/testSheet";
 
@@ -234,5 +234,97 @@ describe("Test Sheet Auto Primary Key Generation & Echo-back", () => {
       backgroundColor: "#a7f3d0",
       bold: true,
     });
+  });
+
+  it("infers Snowflake BigInt, ULID, prefix+UUID, date+sequence, fixed-length codes, and majority-matched UUIDs", () => {
+    // 1. Snowflake / 19-digit BigInt
+    const snowSec = makeSection({
+      columnTypes: ["bigint", "varchar(64)"],
+      workingRows: [
+        ["1735045470123456789", "A"],
+        ["1735045470123456790", "B"],
+      ],
+      newRows: [[null, "C"]],
+    });
+    expect(resolveNewRowsWithAutoPrimaryKeys(snowSec).resolvedNewRows[0]![0]).toBe("1735045470123456791");
+
+    // 2. ULID
+    const ulidSec = makeSection({
+      workingRows: [["01ARZ3NDEKTSV4RRFFQ69G5FAV", "A"]],
+      newRows: [[null, "B"]],
+    });
+    expect(resolveNewRowsWithAutoPrimaryKeys(ulidSec).resolvedNewRows[0]![0]).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
+
+    // 3. Prefix + UUID
+    const prefixUuidSec = makeSection({
+      columnTypes: ["varchar(64)", "varchar(64)"],
+      workingRows: [["usr_003875e7-3e7b-4128-9aa4-356c90578545", "A"]],
+      newRows: [[null, "B"]],
+      editability: {
+        editable: true,
+        allowInsert: true,
+        allowDelete: true,
+        sourceColumns: ["id", "name"],
+        tableMeta: {
+          tableName: "t",
+          primaryKeys: ["id"],
+          columns: [
+            { name: "id", data_type: "varchar(64)", is_nullable: false, is_primary_key: true },
+            { name: "name", data_type: "varchar(64)", is_nullable: true },
+          ],
+        },
+      },
+    });
+    expect(resolveNewRowsWithAutoPrimaryKeys(prefixUuidSec).resolvedNewRows[0]![0]).toMatch(/^usr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+
+    // 4. Date + sequence
+    const dateSeqSec = makeSection({
+      workingRows: [
+        ["ORD-20261224-001", "A"],
+        ["ORD-20261224-009", "B"],
+      ],
+      newRows: [[null, "C"]],
+    });
+    expect(resolveNewRowsWithAutoPrimaryKeys(dateSeqSec).resolvedNewRows[0]![0]).toBe("ORD-20261224-010");
+
+    // 5. Fixed-length uppercase random code
+    const codeSec = makeSection({
+      workingRows: [
+        ["AB12CD34EF", "A"],
+        ["ZX98CV76BN", "B"],
+      ],
+      newRows: [[null, "C"]],
+    });
+    expect(resolveNewRowsWithAutoPrimaryKeys(codeSec).resolvedNewRows[0]![0]).toMatch(/^[A-Z0-9]{10}$/);
+
+    // 6. Majority match (4 UUIDs + 1 legacy outlier)
+    const noisyUuidSec = makeSection({
+      workingRows: [
+        ["003875e7-3e7b-4128-9aa4-356c90578545", "1"],
+        ["113875e7-3e7b-4128-9aa4-356c90578545", "2"],
+        ["223875e7-3e7b-4128-9aa4-356c90578545", "3"],
+        ["333875e7-3e7b-4128-9aa4-356c90578545", "4"],
+        ["legacy-row", "5"],
+      ],
+      newRows: [[null, "New"]],
+    });
+    expect(resolveNewRowsWithAutoPrimaryKeys(noisyUuidSec).resolvedNewRows[0]![0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+
+  it("fills empty PKs in both workingRows and newRows during Full Sync", () => {
+    const sec = makeSection({
+      workingRows: [
+        ["003875e7-3e7b-4128-9aa4-356c90578545", "Keep"],
+        ["", "Cleared Working Row"],
+      ],
+      newRows: [[null, "New Row"]],
+    });
+    const out = resolveFullSyncRowsWithAutoPrimaryKeys(sec, [...sec.workingRows, ...sec.newRows], [0, 1]);
+    expect(out.generatedCount).toBe(2);
+    expect(out.resolvedRows[0]![0]).toBe("003875e7-3e7b-4128-9aa4-356c90578545");
+    expect(out.resolvedRows[1]![0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(out.resolvedRows[2]![0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(out.generatedWorkingPkEdits).toEqual({ 1: { 0: out.resolvedRows[1]![0] } });
+    expect(out.generatedNewPkEdits).toEqual({ 0: { 0: out.resolvedRows[2]![0] } });
   });
 });

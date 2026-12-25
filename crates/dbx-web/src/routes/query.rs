@@ -92,6 +92,8 @@ pub struct ExecuteBatchRequest {
     /// Opt-in single transaction for the whole batch (see
     /// [`dbx_core::query::execute_statements_with_transaction_option`]).
     pub use_transaction: Option<bool>,
+    #[serde(default)]
+    pub execution_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +104,14 @@ pub struct ExecuteUpsertTransactionRequest {
     pub steps: Vec<dbx_core::data_grid_sql::DataGridUpsertStep>,
     pub schema: Option<String>,
     pub catalog: Option<String>,
+    #[serde(default)]
+    pub execution_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelTxExecutionRequest {
+    pub execution_id: String,
 }
 
 #[derive(Deserialize)]
@@ -428,6 +438,8 @@ pub struct PrepareDataGridSaveRequest {
     pub options: dbx_core::data_grid_sql::DataGridSaveStatementOptions,
     #[serde(default)]
     pub driver_profile: Option<String>,
+    #[serde(default)]
+    pub batch_size: Option<usize>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -1072,6 +1084,43 @@ pub async fn execute_script(
     Ok(Json(result))
 }
 
+async fn setup_web_tx_control(
+    state: &Arc<WebState>,
+    execution_id: Option<&str>,
+) -> Option<(String, dbx_core::query::TransactionExecutionControl)> {
+    let exec_id = execution_id.map(str::trim).filter(|s| !s.is_empty())?.to_string();
+    let token = tokio_util::sync::CancellationToken::new();
+    state.tx_executions.write().await.insert(exec_id.clone(), token.clone());
+    let tx = {
+        let mut channels = state.sse_channels.write().await;
+        channels.entry(exec_id.clone()).or_insert_with(|| tokio::sync::broadcast::channel::<String>(256).0).clone()
+    };
+    let ctrl = dbx_core::query::TransactionExecutionControl {
+        execution_id: exec_id.clone(),
+        cancel_token: token,
+        start: std::time::Instant::now(),
+        on_progress: Arc::new(move |progress| {
+            if let Ok(json) = serde_json::to_string(&progress) {
+                let _ = tx.send(json);
+            }
+        }),
+    };
+    Some((exec_id, ctrl))
+}
+
+async fn cleanup_web_tx_control(state: &Arc<WebState>, exec_id: Option<String>) {
+    if let Some(id) = exec_id {
+        state.tx_executions.write().await.remove(&id);
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            if !state_clone.tx_executions.read().await.contains_key(&id) {
+                state_clone.remove_sse_channel(&id).await;
+            }
+        });
+    }
+}
+
 pub async fn execute_in_transaction(
     State(state): State<Arc<WebState>>,
     Json(req): Json<ExecuteBatchRequest>,
@@ -1092,18 +1141,24 @@ pub async fn execute_in_transaction(
         .map_err(AppError::from);
     }
     tracing::debug!(connection_id = %req.connection_id, "execute_in_transaction");
-    let result = dbx_core::query::execute_statements_in_transaction(
+    let setup = setup_web_tx_control(&state, req.execution_id.as_deref()).await;
+    let (exec_id, ctrl) = match setup {
+        Some((id, c)) => (Some(id), Some(c)),
+        None => (None, None),
+    };
+    let result = dbx_core::query::execute_statements_in_transaction_with_control(
         &state.app,
         &req.connection_id,
         &req.database,
         &req.statements,
         req.schema.as_deref(),
         req.catalog.as_deref(),
+        ctrl,
     )
     .await
-    .map_err(AppError::from)?;
-
-    Ok(Json(result))
+    .map_err(AppError::from);
+    cleanup_web_tx_control(&state, exec_id).await;
+    result.map(Json)
 }
 
 pub async fn execute_upsert_in_transaction(
@@ -1111,18 +1166,67 @@ pub async fn execute_upsert_in_transaction(
     Json(req): Json<ExecuteUpsertTransactionRequest>,
 ) -> Result<Json<dbx_core::db::QueryResult>, AppError> {
     tracing::debug!(connection_id = %req.connection_id, "execute_upsert_in_transaction");
-    let result = dbx_core::query::execute_upsert_in_transaction(
+    let setup = setup_web_tx_control(&state, req.execution_id.as_deref()).await;
+    let (exec_id, ctrl) = match setup {
+        Some((id, c)) => (Some(id), Some(c)),
+        None => (None, None),
+    };
+    let result = dbx_core::query::execute_upsert_in_transaction_with_control(
         &state.app,
         &req.connection_id,
         &req.database,
         &req.steps,
         req.schema.as_deref(),
         req.catalog.as_deref(),
+        ctrl,
     )
     .await
-    .map_err(AppError::from)?;
+    .map_err(AppError::from);
+    cleanup_web_tx_control(&state, exec_id).await;
+    result.map(Json)
+}
 
-    Ok(Json(result))
+pub async fn tx_progress(
+    State(state): State<Arc<WebState>>,
+    axum::extract::Path(execution_id): axum::extract::Path<String>,
+) -> Result<
+    axum::response::Sse<impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>>,
+    AppError,
+> {
+    let (tx, created) = {
+        let mut channels = state.sse_channels.write().await;
+        let created = !channels.contains_key(&execution_id);
+        let tx = channels
+            .entry(execution_id.clone())
+            .or_insert_with(|| tokio::sync::broadcast::channel::<String>(256).0)
+            .clone();
+        (tx, created)
+    };
+    if created {
+        let state_clone = state.clone();
+        let id_clone = execution_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            if !state_clone.tx_executions.read().await.contains_key(&id_clone) {
+                state_clone.remove_sse_channel(&id_clone).await;
+            }
+        });
+    }
+    let rx = tx.subscribe();
+    Ok(crate::sse::sse_from_lossy_channel(rx))
+}
+
+pub async fn cancel_tx_execution(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<CancelTxExecutionRequest>,
+) -> Json<serde_json::Value> {
+    let executions = state.tx_executions.read().await;
+    if let Some(token) = executions.get(&req.execution_id) {
+        token.cancel();
+        Json(serde_json::json!({ "cancelled": true }))
+    } else {
+        Json(serde_json::json!({ "cancelled": false }))
+    }
 }
 
 pub async fn excel_com_export(
@@ -1669,16 +1773,35 @@ pub async fn analyze_editable_query_editability(
 pub async fn prepare_data_grid_save(
     Json(req): Json<PrepareDataGridSaveRequest>,
 ) -> Json<dbx_core::data_grid_sql::DataGridSavePreparation> {
-    Json(dbx_core::data_grid_sql::prepare_data_grid_save_for_driver_profile(req.options, req.driver_profile.as_deref()))
+    let res = match req.batch_size.filter(|&n| n >= 2) {
+        Some(batch_size) => dbx_core::data_grid_sql::prepare_data_grid_save_batched(
+            req.options,
+            req.driver_profile.as_deref(),
+            batch_size,
+        ),
+        None => dbx_core::data_grid_sql::prepare_data_grid_save_for_driver_profile(
+            req.options,
+            req.driver_profile.as_deref(),
+        ),
+    };
+    Json(res)
 }
 
 pub async fn prepare_data_grid_upsert_steps(
     Json(req): Json<PrepareDataGridSaveRequest>,
 ) -> Json<dbx_core::data_grid_sql::DataGridUpsertPreparation> {
-    Json(dbx_core::data_grid_sql::prepare_data_grid_upsert_steps_for_driver_profile(
-        req.options,
-        req.driver_profile.as_deref(),
-    ))
+    let res = match req.batch_size.filter(|&n| n >= 2) {
+        Some(batch_size) => dbx_core::data_grid_sql::prepare_data_grid_upsert_steps_batched(
+            req.options,
+            req.driver_profile.as_deref(),
+            batch_size,
+        ),
+        None => dbx_core::data_grid_sql::prepare_data_grid_upsert_steps_for_driver_profile(
+            req.options,
+            req.driver_profile.as_deref(),
+        ),
+    };
+    Json(res)
 }
 
 #[utoipa::path(

@@ -1,7 +1,16 @@
 import * as api from "@/lib/backend/api";
+import type { TransactionExecutionProgress } from "@/lib/backend/tauri";
 import type { CellValue } from "@/lib/dataGrid/cellValue";
+
+export const TEST_SHEET_BATCH_SIZE = 200;
+
+export interface TestSheetCommitExecutionOptions {
+  executionId?: string;
+  onProgress?: (progress: TransactionExecutionProgress) => void;
+  signal?: { cancelled: boolean };
+}
 import type { DataGridSaveStatementOptions } from "@/lib/dataGrid/dataGridSql";
-import { resolveNewRowsWithAutoPrimaryKeys } from "@/lib/testSheet/testSheetPkGenerator";
+import { resolveFullSyncRowsWithAutoPrimaryKeys, resolveNewRowsWithAutoPrimaryKeys } from "@/lib/testSheet/testSheetPkGenerator";
 import type { ConnectionConfig, DatabaseType } from "@/types/database";
 import type { TestSheetImportPlan, TestSheetImportSectionPlan, TestSheetSection, TestSheetSectionChangeCounts, TestSheetSession } from "@/types/testSheet";
 
@@ -18,12 +27,11 @@ export function sectionChangeCounts(section: TestSheetSection): TestSheetSection
 }
 
 export function sectionFullSyncRowCount(section: TestSheetSection): { activeRows: number; deletes: number; total: number } {
-  const deletedCount = section.deletedRows.length;
-  const activeRows = Math.max(0, section.workingRows.length - deletedCount) + section.newRows.length;
+  const activeRows = Math.max(0, section.workingRows.length - section.deletedRows.length) + section.newRows.length;
   return {
     activeRows,
-    deletes: deletedCount,
-    total: activeRows + deletedCount,
+    deletes: 0,
+    total: activeRows,
   };
 }
 
@@ -89,7 +97,7 @@ export async function buildTestSheetImportPlan(session: TestSheetSession, ordere
       includeDatabaseName: options.includeDatabaseName ?? false,
     };
 
-    const prepared = await api.prepareDataGridSave(stmtOptions, connection?.driver_profile);
+    const prepared = await api.prepareDataGridSave(stmtOptions, connection?.driver_profile, TEST_SHEET_BATCH_SIZE);
     if (prepared.validationError) {
       hasValidationError = true;
     }
@@ -121,7 +129,7 @@ export async function buildTestSheetImportPlan(session: TestSheetSession, ordere
  * Verifies any keyless-row safety guards and executes all prepared statements
  * across all tables inside a single database transaction.
  */
-export async function executeTestSheetImportPlan(session: TestSheetSession, plan: TestSheetImportPlan): Promise<{ affectedRows: number }> {
+export async function executeTestSheetImportPlan(session: TestSheetSession, plan: TestSheetImportPlan, options?: TestSheetCommitExecutionOptions): Promise<{ affectedRows: number }> {
   if (plan.hasValidationError) {
     const firstError = plan.sections.find((sec) => sec.validationError)?.validationError;
     throw new Error(firstError ?? "Import validation failed.");
@@ -129,6 +137,9 @@ export async function executeTestSheetImportPlan(session: TestSheetSession, plan
 
   for (const sectionPlan of plan.sections) {
     for (const guard of sectionPlan.keylessGuards) {
+      if (options?.signal?.cancelled) {
+        throw new Error("Transaction cancelled by user.");
+      }
       const checkResult = await api.executeQuery(session.connectionId, session.database, guard.sql, sectionPlan.executionSchema ?? session.schema);
       const count = Number(checkResult?.rows?.[0]?.[0]);
       if (!Number.isFinite(count)) {
@@ -153,9 +164,19 @@ export async function executeTestSheetImportPlan(session: TestSheetSession, plan
   const executionSchemas = new Set(plan.sections.map((sec) => sec.executionSchema).filter((s): s is string => Boolean(s)));
   const executionSchema = executionSchemas.size === 1 ? [...executionSchemas][0] : session.schema;
 
-  const result = await api.executeInTransaction(session.connectionId, session.database, allStatements, executionSchema, session.catalog, allBoundStatements);
+  if (options?.signal?.cancelled) {
+    throw new Error("Transaction cancelled by user.");
+  }
 
-  return { affectedRows: result?.affected_rows ?? 0 };
+  const unlisten = options?.executionId && options?.onProgress ? await api.onTxProgress(options.executionId, options.onProgress) : undefined;
+  try {
+    const result = options?.executionId
+      ? await api.executeInTransaction(session.connectionId, session.database, allStatements, executionSchema, session.catalog, allBoundStatements, options.executionId)
+      : await api.executeInTransaction(session.connectionId, session.database, allStatements, executionSchema, session.catalog, allBoundStatements);
+    return { affectedRows: result?.affected_rows ?? 0 };
+  } finally {
+    unlisten?.();
+  }
 }
 
 /**
@@ -177,7 +198,7 @@ export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orde
     const counts: TestSheetSectionChangeCounts = {
       updates: Math.max(0, section.workingRows.length - section.deletedRows.length),
       inserts: section.newRows.length,
-      deletes: section.deletedRows.length,
+      deletes: 0,
       total: syncCounts.total,
     };
 
@@ -200,6 +221,7 @@ export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orde
 
     const deletedSet = new Set(section.deletedRows);
     const activeScreenRows: CellValue[][] = [];
+    const workingRowSourceIndexes: number[] = [];
     for (let rowIdx = 0; rowIdx < section.workingRows.length; rowIdx += 1) {
       if (deletedSet.has(rowIdx)) continue;
       const merged = [...(section.workingRows[rowIdx] ?? [])];
@@ -209,14 +231,17 @@ export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orde
           merged[Number(colKey)] = val;
         }
       }
+      workingRowSourceIndexes.push(rowIdx);
       activeScreenRows.push(merged);
     }
 
-    const { resolvedNewRows, generatedPkEdits, generatedCount } = resolveNewRowsWithAutoPrimaryKeys(section);
-    for (const row of resolvedNewRows) {
-      activeScreenRows.push(row);
+    for (const row of section.newRows) {
+      activeScreenRows.push([...row]);
     }
 
+    const { resolvedRows, generatedNewPkEdits, generatedWorkingPkEdits } = resolveFullSyncRowsWithAutoPrimaryKeys(section, activeScreenRows, workingRowSourceIndexes);
+
+    // Pure Upsert: never emit any DELETE statements during Full Sync.
     const prepared = await api.prepareDataGridUpsertSteps(
       {
         databaseType: (connection?.db_type ?? session.databaseType) as DatabaseType | undefined,
@@ -226,11 +251,12 @@ export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orde
         sourceColumns: section.editability.sourceColumns,
         rows: section.workingRows,
         dirtyRows: [],
-        deletedRows: [...section.deletedRows],
-        newRows: activeScreenRows,
+        deletedRows: [],
+        newRows: resolvedRows,
         includeDatabaseName: options.includeDatabaseName ?? false,
       },
       connection?.driver_profile,
+      TEST_SHEET_BATCH_SIZE,
     );
 
     if (prepared.validationError) {
@@ -262,7 +288,8 @@ export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orde
       keylessGuards: [],
       upsertSteps: prepared.steps,
       executionSchema: prepared.executionSchema,
-      generatedPkEdits: generatedCount > 0 ? generatedPkEdits : undefined,
+      generatedPkEdits: Object.keys(generatedNewPkEdits).length > 0 ? generatedNewPkEdits : undefined,
+      generatedWorkingPkEdits: Object.keys(generatedWorkingPkEdits).length > 0 ? generatedWorkingPkEdits : undefined,
       validationError: prepared.validationError,
     });
   }
@@ -279,7 +306,7 @@ export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orde
  * Executes all full-sync upsert steps across every section inside ONE single
  * backend database transaction.
  */
-export async function executeTestSheetFullSyncPlan(session: TestSheetSession, plan: TestSheetImportPlan): Promise<{ affectedRows: number }> {
+export async function executeTestSheetFullSyncPlan(session: TestSheetSession, plan: TestSheetImportPlan, options?: TestSheetCommitExecutionOptions): Promise<{ affectedRows: number }> {
   if (plan.hasValidationError) {
     const firstError = plan.sections.find((sec) => sec.validationError)?.validationError;
     throw new Error(firstError ?? "Full sync validation failed.");
@@ -293,6 +320,17 @@ export async function executeTestSheetFullSyncPlan(session: TestSheetSession, pl
   const executionSchemas = new Set(plan.sections.map((sec) => sec.executionSchema).filter((s): s is string => Boolean(s)));
   const executionSchema = executionSchemas.size === 1 ? [...executionSchemas][0] : session.schema;
 
-  const result = await api.executeUpsertInTransaction(session.connectionId, session.database, allSteps, executionSchema, session.catalog);
-  return { affectedRows: result?.affected_rows ?? 0 };
+  if (options?.signal?.cancelled) {
+    throw new Error("Transaction cancelled by user.");
+  }
+
+  const unlisten = options?.executionId && options?.onProgress ? await api.onTxProgress(options.executionId, options.onProgress) : undefined;
+  try {
+    const result = options?.executionId
+      ? await api.executeUpsertInTransaction(session.connectionId, session.database, allSteps, executionSchema, session.catalog, options.executionId)
+      : await api.executeUpsertInTransaction(session.connectionId, session.database, allSteps, executionSchema, session.catalog);
+    return { affectedRows: result?.affected_rows ?? 0 };
+  } finally {
+    unlisten?.();
+  }
 }

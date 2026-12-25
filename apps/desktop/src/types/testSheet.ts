@@ -194,6 +194,8 @@ export interface TestSheetImportSectionPlan {
   executionSchema?: string;
   /** Auto-generated PK values per newRowIndex -> colIndex -> value to echo & highlight after commit. */
   generatedPkEdits?: Record<number, Record<number, CellValue>>;
+  /** Auto-generated PK values per workingRowIndex -> colIndex -> value in Full Sync mode. */
+  generatedWorkingPkEdits?: Record<number, Record<number, CellValue>>;
   validationError?: string;
 }
 

@@ -1973,7 +1973,7 @@ export async function executeScriptWith2pc(connectionId: string, database: strin
   });
 }
 
-export async function executeInTransaction(connectionId: string, database: string, statements: string[], schema?: string, catalog?: string, boundStatements?: BlobBoundStatement[]): Promise<QueryResult> {
+export async function executeInTransaction(connectionId: string, database: string, statements: string[], schema?: string, catalog?: string, boundStatements?: BlobBoundStatement[], executionId?: string): Promise<QueryResult> {
   return post("/api/query/execute-in-transaction", {
     connectionId,
     database,
@@ -1981,17 +1981,39 @@ export async function executeInTransaction(connectionId: string, database: strin
     schema,
     catalog,
     boundStatements,
+    executionId,
   });
 }
 
-export async function executeUpsertInTransaction(connectionId: string, database: string, steps: import("./tauri").DataGridUpsertStep[], schema?: string, catalog?: string): Promise<QueryResult> {
+export async function executeUpsertInTransaction(connectionId: string, database: string, steps: import("./tauri").DataGridUpsertStep[], schema?: string, catalog?: string, executionId?: string): Promise<QueryResult> {
   return post("/api/query/execute-upsert-in-transaction", {
     connectionId,
     database,
     steps,
     schema,
     catalog,
+    executionId,
   });
+}
+
+export async function cancelTxExecution(executionId: string): Promise<boolean> {
+  const res = await post<{ cancelled?: boolean }>("/api/query/tx-cancel", { executionId });
+  return Boolean(res?.cancelled);
+}
+
+export async function onTxProgress(executionId: string, callback: (progress: import("./tauri").TransactionExecutionProgress) => void): Promise<() => void> {
+  const es = new EventSource(apiUrl(`/api/query/tx-progress/${encodeURIComponent(executionId)}`));
+  es.onmessage = (event) => {
+    try {
+      const payload = JSON.parse(event.data) as import("./tauri").TransactionExecutionProgress;
+      callback(payload);
+    } catch {
+      // Ignore malformed SSE keepalive frames
+    }
+  };
+  return () => {
+    es.close();
+  };
 }
 
 export async function excelComExport(request: import("./tauri").ExcelComExportRequest): Promise<import("./tauri").ExcelComExportResult> {
@@ -2356,12 +2378,12 @@ export async function analyzeEditableQueryEditability(sql: string): Promise<Quer
   return post("/api/query/analyze-editability", { sql });
 }
 
-export async function prepareDataGridSave(options: DataGridSaveStatementOptions, driverProfile?: string): Promise<DataGridSavePreparation> {
-  return post("/api/query/prepare-data-grid-save", { options, driverProfile });
+export async function prepareDataGridSave(options: DataGridSaveStatementOptions, driverProfile?: string, batchSize?: number): Promise<DataGridSavePreparation> {
+  return post("/api/query/prepare-data-grid-save", { options, driverProfile, batchSize });
 }
 
-export async function prepareDataGridUpsertSteps(options: DataGridSaveStatementOptions, driverProfile?: string): Promise<import("./tauri").DataGridUpsertPreparation> {
-  return post("/api/query/prepare-data-grid-upsert-steps", { options, driverProfile });
+export async function prepareDataGridUpsertSteps(options: DataGridSaveStatementOptions, driverProfile?: string, batchSize?: number): Promise<import("./tauri").DataGridUpsertPreparation> {
+  return post("/api/query/prepare-data-grid-upsert-steps", { options, driverProfile, batchSize });
 }
 
 export async function extractDataGridSelection(request: DataGridExtractRequest): Promise<DataGridExtractResult> {

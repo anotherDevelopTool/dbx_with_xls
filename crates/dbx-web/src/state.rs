@@ -47,6 +47,7 @@ pub struct WebState {
     pub transfer_progress_channels: RwLock<HashMap<String, Arc<TransferProgressChannel>>>,
     pub table_import_channels: RwLock<HashMap<String, watch::Sender<String>>>,
     pub sql_file_executions: RwLock<HashMap<String, CancellationToken>>,
+    pub tx_executions: RwLock<HashMap<String, CancellationToken>>,
     /// Failure logs of the executions this process ran, scoped to the session
     /// that started them (dbx#11619).
     pub sql_file_failure_logs: dbx_core::sql_file_import::SqlFileFailureLogRegistry,
@@ -91,6 +92,7 @@ impl WebState {
             table_import_channels: RwLock::new(HashMap::new()),
             sql_file_failure_logs: Default::default(),
             sql_file_executions: RwLock::new(HashMap::new()),
+            tx_executions: RwLock::new(HashMap::new()),
             managed_sql_previews: Default::default(),
             nacos_imports: RwLock::new(HashMap::new()),
             login_rate_limit: Mutex::new(LoginRateLimit { fail_count: 0, locked_until: None }),

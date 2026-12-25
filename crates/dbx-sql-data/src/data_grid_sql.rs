@@ -482,6 +482,22 @@ pub fn prepare_data_grid_save_for_driver_profile(
     options: DataGridSaveStatementOptions,
     driver_profile: Option<&str>,
 ) -> DataGridSavePreparation {
+    prepare_data_grid_save_with_batch(options, driver_profile, None)
+}
+
+pub fn prepare_data_grid_save_batched(
+    options: DataGridSaveStatementOptions,
+    driver_profile: Option<&str>,
+    batch_size: usize,
+) -> DataGridSavePreparation {
+    prepare_data_grid_save_with_batch(options, driver_profile, (batch_size >= 2).then_some(batch_size))
+}
+
+fn prepare_data_grid_save_with_batch(
+    options: DataGridSaveStatementOptions,
+    driver_profile: Option<&str>,
+    batch_size: Option<usize>,
+) -> DataGridSavePreparation {
     let validation_error = validate_data_grid_save(&options);
     if validation_error.is_some() {
         return DataGridSavePreparation {
@@ -517,8 +533,17 @@ pub fn prepare_data_grid_save_for_driver_profile(
         };
     }
     let mut bound_statements = Vec::new();
-    let statements =
-        build_data_grid_save_statements(&options, driver_profile, &mut keyless_guards, &mut bound_statements);
+    let statements = if let Some(batch_limit) = batch_size {
+        build_data_grid_save_statements_batched(
+            &options,
+            driver_profile,
+            &mut keyless_guards,
+            &mut bound_statements,
+            batch_limit,
+        )
+    } else {
+        build_data_grid_save_statements(&options, driver_profile, &mut keyless_guards, &mut bound_statements)
+    };
     if !bound_statements.iter().any(|statement| !statement.blob_parameters.is_empty()) {
         bound_statements.clear();
     }
@@ -537,6 +562,22 @@ pub fn prepare_data_grid_save_for_driver_profile(
 pub fn prepare_data_grid_upsert_steps_for_driver_profile(
     options: DataGridSaveStatementOptions,
     driver_profile: Option<&str>,
+) -> DataGridUpsertPreparation {
+    prepare_data_grid_upsert_steps_with_batch(options, driver_profile, None)
+}
+
+pub fn prepare_data_grid_upsert_steps_batched(
+    options: DataGridSaveStatementOptions,
+    driver_profile: Option<&str>,
+    batch_size: usize,
+) -> DataGridUpsertPreparation {
+    prepare_data_grid_upsert_steps_with_batch(options, driver_profile, (batch_size >= 2).then_some(batch_size))
+}
+
+fn prepare_data_grid_upsert_steps_with_batch(
+    options: DataGridSaveStatementOptions,
+    driver_profile: Option<&str>,
+    batch_size: Option<usize>,
 ) -> DataGridUpsertPreparation {
     let execution_schema = data_grid_save_execution_schema(options.database_type, driver_profile, &options.table_meta);
     if !supports_relational_copy_predicates(options.database_type)
@@ -591,6 +632,14 @@ pub fn prepare_data_grid_upsert_steps_for_driver_profile(
     let primary_key_set: Vec<String> = primary_keys.iter().map(|pk| normalize_column_name(pk)).collect();
 
     let mut steps = Vec::new();
+    let batch_limit = batch_size.map(|n| n.clamp(2, 500));
+    let can_batch_delete_in = batch_limit.is_some()
+        && primary_keys.len() == 1
+        && matches!(
+            options.database_type,
+            Some(DatabaseType::Mysql | DatabaseType::Postgres | DatabaseType::Sqlite)
+        );
+    let mut batched_delete_predicates = Vec::new();
     for row_index in &options.deleted_rows {
         let Some(row) = options.rows.get(*row_index) else {
             continue;
@@ -610,6 +659,10 @@ pub fn prepare_data_grid_upsert_steps_for_driver_profile(
             column_info,
             options.identifier_quote.as_deref(),
         );
+        if can_batch_delete_in {
+            batched_delete_predicates.push(predicate);
+            continue;
+        }
         let delete_sql = data_grid_statement(
             options.database_type,
             data_grid_delete_sql(options.database_type, &table, &predicate.sql),
@@ -620,10 +673,33 @@ pub fn prepare_data_grid_upsert_steps_for_driver_profile(
             fallback_insert_sql: None,
         });
     }
+    if !batched_delete_predicates.is_empty() {
+        let mut delete_statements = Vec::new();
+        push_mysql_key_predicate_batches(
+            &mut delete_statements,
+            &format!("DELETE FROM {table} WHERE "),
+            batched_delete_predicates,
+        );
+        for delete_sql in delete_statements {
+            steps.push(DataGridUpsertStep {
+                primary_sql: Some(delete_sql),
+                exists_sql: None,
+                fallback_insert_sql: None,
+            });
+        }
+    }
 
     let starrocks = options.database_type == Some(DatabaseType::StarRocks)
         || (options.database_type == Some(DatabaseType::Mysql)
             && driver_profile.is_some_and(|profile| profile.eq_ignore_ascii_case("starrocks")));
+    let can_batch_upsert = batch_limit.is_some()
+        && !starrocks
+        && matches!(
+            options.database_type,
+            Some(DatabaseType::Mysql | DatabaseType::Postgres | DatabaseType::Sqlite)
+        );
+    let mut batch_upsert_cols: Option<Vec<String>> = None;
+    let mut batch_upsert_tuples: Vec<String> = Vec::new();
 
     for row in &options.new_rows {
         let insert_pairs: Vec<(&str, &Value)> = save_columns
@@ -633,6 +709,17 @@ pub fn prepare_data_grid_upsert_steps_for_driver_profile(
             .filter(|(column, value)| {
                 let info = column_info_for(column_info, column);
                 !info.is_some_and(is_auto_generated_column) || !grid_value_is_empty(value)
+            })
+            .filter(|(column, value)| {
+                // SQLite does not support `DEFAULT` inside `VALUES (...)`; omit NOT NULL defaulted NULLs so SQLite applies the column default.
+                if options.database_type == Some(DatabaseType::Sqlite) && value.is_null() {
+                    if let Some(info) = column_info_for(column_info, column) {
+                        if !info.is_nullable && info.column_default.as_deref().is_some_and(|d| !d.trim().is_empty()) {
+                            return false;
+                        }
+                    }
+                }
+                true
             })
             .filter(|(column, _)| {
                 !is_grid_insert_omitted_column(
@@ -659,12 +746,22 @@ pub fn prepare_data_grid_upsert_steps_for_driver_profile(
             let values = insert_pairs
                 .iter()
                 .map(|(column, value)| {
-                    if starrocks && value.is_null() {
+                    if value.is_null() {
                         let info = column_info_for(column_info, column);
-                        if info.is_some_and(|i| i.is_nullable) {
-                            return "NULL".to_string();
+                        if starrocks {
+                            return if info.is_some_and(|i| i.is_nullable) {
+                                "NULL".to_string()
+                            } else {
+                                "DEFAULT".to_string()
+                            };
                         }
-                        return "DEFAULT".to_string();
+                        if matches!(options.database_type, Some(DatabaseType::Mysql | DatabaseType::Postgres))
+                            && info.is_some_and(|i| {
+                                !i.is_nullable && i.column_default.as_deref().is_some_and(|d| !d.trim().is_empty())
+                            })
+                        {
+                            return "DEFAULT".to_string();
+                        }
                     }
                     format_grid_save_sql_literal(
                         value,
@@ -688,6 +785,67 @@ pub fn prepare_data_grid_upsert_steps_for_driver_profile(
         let has_complete_pk = pk_indexes
             .iter()
             .all(|idx| row.get(*idx).is_some_and(|val| !grid_value_is_empty(val)));
+        if can_batch_upsert && has_complete_pk && !insert_pairs.is_empty() {
+            let row_cols: Vec<String> = insert_pairs
+                .iter()
+                .map(|(column, _)| (*column).to_string())
+                .collect();
+            let row_values = insert_pairs
+                .iter()
+                .map(|(column, value)| {
+                    if value.is_null()
+                        && matches!(options.database_type, Some(DatabaseType::Mysql | DatabaseType::Postgres))
+                        && column_info_for(column_info, column).is_some_and(|i| {
+                            !i.is_nullable && i.column_default.as_deref().is_some_and(|d| !d.trim().is_empty())
+                        })
+                    {
+                        return "DEFAULT".to_string();
+                    }
+                    format_grid_save_sql_literal(
+                        value,
+                        options.database_type,
+                        column_info_for(column_info, column),
+                        options.identifier_quote.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let should_flush = batch_upsert_cols.as_ref().is_some_and(|cols| cols != &row_cols)
+                || batch_limit.is_some_and(|limit| batch_upsert_tuples.len() >= limit);
+            if should_flush {
+                if let Some(cols) = batch_upsert_cols.take() {
+                    flush_batched_upsert_rows(
+                        &mut steps,
+                        options.database_type,
+                        &table,
+                        &cols,
+                        std::mem::take(&mut batch_upsert_tuples),
+                        primary_keys,
+                        &primary_key_set,
+                        column_info,
+                        options.identifier_quote.as_deref(),
+                    );
+                }
+            }
+            if batch_upsert_cols.is_none() {
+                batch_upsert_cols = Some(row_cols);
+            }
+            batch_upsert_tuples.push(format!("({row_values})"));
+            continue;
+        }
+        if let Some(cols) = batch_upsert_cols.take() {
+            flush_batched_upsert_rows(
+                &mut steps,
+                options.database_type,
+                &table,
+                &cols,
+                std::mem::take(&mut batch_upsert_tuples),
+                primary_keys,
+                &primary_key_set,
+                column_info,
+                options.identifier_quote.as_deref(),
+            );
+        }
         if !has_complete_pk {
             steps.push(DataGridUpsertStep {
                 primary_sql: None,
@@ -752,12 +910,109 @@ pub fn prepare_data_grid_upsert_steps_for_driver_profile(
             fallback_insert_sql: Some(insert_sql),
         });
     }
+    if let Some(cols) = batch_upsert_cols.take() {
+        flush_batched_upsert_rows(
+            &mut steps,
+            options.database_type,
+            &table,
+            &cols,
+            std::mem::take(&mut batch_upsert_tuples),
+            primary_keys,
+            &primary_key_set,
+            column_info,
+            options.identifier_quote.as_deref(),
+        );
+    }
 
     DataGridUpsertPreparation {
         validation_error: None,
         steps,
         execution_schema,
     }
+}
+
+fn flush_batched_upsert_rows(
+    steps: &mut Vec<DataGridUpsertStep>,
+    database_type: Option<DatabaseType>,
+    table: &str,
+    cols: &[String],
+    tuples: Vec<String>,
+    primary_keys: &[String],
+    primary_key_set: &[String],
+    column_info: &[DataGridColumnInfo],
+    identifier_quote: Option<&str>,
+) {
+    if tuples.is_empty() {
+        return;
+    }
+    let cols_sql = cols
+        .iter()
+        .map(|col| data_grid_identifier(database_type, col, identifier_quote))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values_sql = tuples.join(", ");
+    let update_cols: Vec<&String> = cols
+        .iter()
+        .filter(|col| {
+            !primary_key_set.contains(&normalize_column_name(col))
+                && !is_grid_update_omitted_column(
+                    database_type,
+                    column_info_for(column_info, col),
+                    Some(col.as_str()),
+                    primary_key_set,
+                )
+        })
+        .collect();
+
+    let sql = match database_type {
+        Some(DatabaseType::Mysql) => {
+            if update_cols.is_empty() {
+                if let Some(first_pk) = primary_keys.first() {
+                    let pk_quoted = data_grid_identifier(database_type, first_pk, identifier_quote);
+                    format!("INSERT INTO {table} ({cols_sql}) VALUES {values_sql} ON DUPLICATE KEY UPDATE {pk_quoted} = VALUES({pk_quoted})")
+                } else {
+                    format!("INSERT INTO {table} ({cols_sql}) VALUES {values_sql}")
+                }
+            } else {
+                let updates = update_cols
+                    .iter()
+                    .map(|col| {
+                        let quoted = data_grid_identifier(database_type, col, identifier_quote);
+                        format!("{quoted} = VALUES({quoted})")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("INSERT INTO {table} ({cols_sql}) VALUES {values_sql} ON DUPLICATE KEY UPDATE {updates}")
+            }
+        }
+        Some(DatabaseType::Postgres | DatabaseType::Sqlite) => {
+            let pk_cols_sql = primary_keys
+                .iter()
+                .map(|pk| data_grid_identifier(database_type, pk, identifier_quote))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if update_cols.is_empty() {
+                format!("INSERT INTO {table} ({cols_sql}) VALUES {values_sql} ON CONFLICT ({pk_cols_sql}) DO NOTHING")
+            } else {
+                let updates = update_cols
+                    .iter()
+                    .map(|col| {
+                        let quoted = data_grid_identifier(database_type, col, identifier_quote);
+                        format!("{quoted} = EXCLUDED.{quoted}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("INSERT INTO {table} ({cols_sql}) VALUES {values_sql} ON CONFLICT ({pk_cols_sql}) DO UPDATE SET {updates}")
+            }
+        }
+        _ => format!("INSERT INTO {table} ({cols_sql}) VALUES {values_sql}"),
+    };
+
+    steps.push(DataGridUpsertStep {
+        primary_sql: Some(data_grid_statement(database_type, sql)),
+        exists_sql: None,
+        fallback_insert_sql: None,
+    });
 }
 
 /// Relational SQL UPDATE/WHERE predicates are not meaningful for graph,
@@ -2376,6 +2631,435 @@ fn build_data_grid_save_statements(
             false,
             bound_statements,
         ));
+    }
+
+    keyless_guards.extend(guarded_predicates.into_iter().map(|predicate| DataGridSaveGuard {
+        sql: format!("SELECT COUNT(*) AS {KEYLESS_GUARD_COUNT_ALIAS} FROM {table} WHERE ({})", predicate.sql),
+        max_matched_rows: 1,
+        min_matched_rows: u32::from(predicate.requires_match),
+        message: if options.database_type == Some(DatabaseType::ClickHouse) {
+            CLICKHOUSE_NON_UNIQUE_KEY_ERROR.to_string()
+        } else {
+            KEYLESS_AMBIGUOUS_ROW_ERROR.to_string()
+        },
+        min_message: predicate.requires_match.then(|| POSTGRES_CTID_STALE_ROW_ERROR.to_string()),
+    }));
+
+    statements
+}
+
+struct BatchedCaseUpdateRow {
+    pk_literal: String,
+    col_literals: Vec<String>,
+}
+
+fn flush_batched_case_updates(
+    statements: &mut Vec<String>,
+    database_type: Option<DatabaseType>,
+    table: &str,
+    pk_col_quoted: &str,
+    target_cols_quoted: &[String],
+    rows: Vec<BatchedCaseUpdateRow>,
+) {
+    if rows.is_empty() || target_cols_quoted.is_empty() {
+        return;
+    }
+    if rows.len() == 1 {
+        let row = &rows[0];
+        let sets = target_cols_quoted
+            .iter()
+            .zip(&row.col_literals)
+            .map(|(col, val)| format!("{col} = {val}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let predicate = format!("{pk_col_quoted} = {}", row.pk_literal);
+        let stmt = data_grid_update_sql(database_type, table, &sets, &predicate);
+        statements.push(data_grid_statement(database_type, stmt));
+        return;
+    }
+    let pk_list = rows.iter().map(|r| r.pk_literal.as_str()).collect::<Vec<_>>().join(", ");
+    let sets = target_cols_quoted
+        .iter()
+        .enumerate()
+        .map(|(col_idx, col_quoted)| {
+            let first = &rows[0].col_literals[col_idx];
+            if rows.iter().all(|r| &r.col_literals[col_idx] == first) {
+                format!("{col_quoted} = {first}")
+            } else {
+                let cases = rows
+                    .iter()
+                    .map(|r| format!("WHEN {} THEN {}", r.pk_literal, r.col_literals[col_idx]))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("{col_quoted} = CASE {pk_col_quoted} {cases} ELSE {col_quoted} END")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let predicate = format!("{pk_col_quoted} IN ({pk_list})");
+    let stmt = data_grid_update_sql(database_type, table, &sets, &predicate);
+    statements.push(data_grid_statement(database_type, stmt));
+}
+
+fn flush_batched_multi_row_inserts(
+    statements: &mut Vec<String>,
+    database_type: Option<DatabaseType>,
+    table: &str,
+    cols_quoted: &[String],
+    tuples: Vec<String>,
+) {
+    if tuples.is_empty() || cols_quoted.is_empty() {
+        return;
+    }
+    let cols_sql = cols_quoted.join(", ");
+    let values_sql = tuples.join(", ");
+    statements.push(data_grid_statement(
+        database_type,
+        format!("INSERT INTO {table} ({cols_sql}) VALUES {values_sql}"),
+    ));
+}
+
+fn build_data_grid_save_statements_batched(
+    options: &DataGridSaveStatementOptions,
+    driver_profile: Option<&str>,
+    keyless_guards: &mut Vec<DataGridSaveGuard>,
+    bound_statements: &mut Vec<dbx_types::types::BlobBoundStatement>,
+    batch_size: usize,
+) -> Vec<String> {
+    if options.database_type == Some(DatabaseType::Tdengine)
+        || options.database_type == Some(DatabaseType::Salesforce)
+        || uses_iotdb_table_model_save(options)
+        || options.database_type == Some(DatabaseType::OceanbaseOracle)
+    {
+        return build_data_grid_save_statements(options, driver_profile, keyless_guards, bound_statements);
+    }
+
+    let starrocks = options.database_type == Some(DatabaseType::StarRocks)
+        || (options.database_type == Some(DatabaseType::Mysql)
+            && driver_profile.is_some_and(|profile| profile.eq_ignore_ascii_case("starrocks")));
+    let save_columns = effective_columns(options);
+    let column_info = options.table_meta.columns.as_deref().unwrap_or(&[]);
+    let schema = crate::sql_dialect::table_data_schema(
+        options.database_type,
+        driver_profile,
+        options.table_meta.schema.as_deref(),
+    );
+    let table = data_grid_save_table_name(options, schema);
+    let mut statements = Vec::new();
+    let primary_key_set: Vec<String> =
+        options.table_meta.primary_keys.iter().map(|primary_key| normalize_column_name(primary_key)).collect();
+
+    let postgres_ctid_locator = is_postgres_ctid_primary_keys(options.database_type, &options.table_meta.primary_keys)
+        && find_column_index(options.database_type, &save_columns, DBX_ROWID_COLUMN).is_some();
+    let guards_keyless_predicates = (primary_key_set.is_empty() && uses_keyless_row_predicate(options.database_type))
+        || postgres_ctid_locator
+        || options.database_type == Some(DatabaseType::ClickHouse);
+    let mut guarded_predicates: Vec<GuardedPredicate> = Vec::new();
+    let guard_predicate = |predicate: &str, guarded: &mut Vec<GuardedPredicate>| {
+        if !guards_keyless_predicates || predicate.trim().is_empty() {
+            return;
+        }
+        if !guarded.iter().any(|existing| existing.sql == predicate) {
+            guarded.push(GuardedPredicate { sql: predicate.to_string(), requires_match: postgres_ctid_locator });
+        }
+    };
+
+    let can_batch_case_update = !guards_keyless_predicates
+        && options.table_meta.primary_keys.len() == 1
+        && matches!(
+            options.database_type,
+            Some(DatabaseType::Mysql | DatabaseType::Postgres | DatabaseType::Sqlite)
+        );
+    let update_batch_limit = batch_size.clamp(2, 200);
+    let mut active_update_cols: Option<Vec<String>> = None;
+    let mut active_pk_col: String = String::new();
+    let mut active_update_rows: Vec<BatchedCaseUpdateRow> = Vec::new();
+
+    for (row_index, changes) in &options.dirty_rows {
+        let Some(row) = options.rows.get(*row_index) else {
+            continue;
+        };
+        let mut col_pairs: Vec<(String, String)> = Vec::new();
+        for (column_index, value) in changes {
+            let Some(column) = save_columns.get(*column_index).and_then(|c| c.as_deref()) else {
+                continue;
+            };
+            if is_grid_update_omitted_column(
+                options.database_type,
+                column_info_for(column_info, column),
+                Some(column),
+                &primary_key_set,
+            ) {
+                continue;
+            }
+            col_pairs.push((
+                data_grid_identifier(options.database_type, column, options.identifier_quote.as_deref()),
+                format_grid_save_sql_literal(
+                    value,
+                    options.database_type,
+                    column_info_for(column_info, column),
+                    options.identifier_quote.as_deref(),
+                ),
+            ));
+        }
+        if col_pairs.is_empty() {
+            continue;
+        }
+        let mut predicate = build_primary_key_predicate(
+            options.database_type,
+            &options.table_meta.primary_keys,
+            &save_columns,
+            row,
+            column_info,
+            options.identifier_quote.as_deref(),
+        );
+        let guarded_lob = append_oceanbase_lob_save_guards(
+            options,
+            &save_columns,
+            row,
+            changes.iter().map(|(index, _)| *index),
+            &mut predicate.sql,
+        );
+        if guarded_lob {
+            predicate.plain = None;
+        }
+        guard_predicate(&predicate.sql, &mut guarded_predicates);
+
+        if can_batch_case_update && !guarded_lob {
+            if let Some(plain) = predicate.plain.as_ref() {
+                let target_cols: Vec<String> = col_pairs.iter().map(|(c, _)| c.clone()).collect();
+                let col_literals: Vec<String> = col_pairs.into_iter().map(|(_, v)| v).collect();
+                let should_flush = active_update_cols.as_ref().is_some_and(|cols| cols != &target_cols)
+                    || (!active_pk_col.is_empty() && active_pk_col != plain.column)
+                    || active_update_rows.len() >= update_batch_limit;
+                if should_flush {
+                    if let Some(cols) = active_update_cols.take() {
+                        flush_batched_case_updates(
+                            &mut statements,
+                            options.database_type,
+                            &table,
+                            &active_pk_col,
+                            &cols,
+                            std::mem::take(&mut active_update_rows),
+                        );
+                    }
+                }
+                if active_update_cols.is_none() {
+                    active_update_cols = Some(target_cols);
+                    active_pk_col = plain.column.clone();
+                }
+                active_update_rows.push(BatchedCaseUpdateRow {
+                    pk_literal: plain.literal.clone(),
+                    col_literals,
+                });
+                continue;
+            }
+        }
+
+        if let Some(cols) = active_update_cols.take() {
+            flush_batched_case_updates(
+                &mut statements,
+                options.database_type,
+                &table,
+                &active_pk_col,
+                &cols,
+                std::mem::take(&mut active_update_rows),
+            );
+        }
+        let sets = col_pairs
+            .into_iter()
+            .map(|(col, val)| format!("{col} = {val}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let statement = data_grid_update_sql(options.database_type, &table, &sets, &predicate.sql);
+        statements.push(data_grid_save_statement(options.database_type, statement, guarded_lob, bound_statements));
+    }
+    if let Some(cols) = active_update_cols.take() {
+        flush_batched_case_updates(
+            &mut statements,
+            options.database_type,
+            &table,
+            &active_pk_col,
+            &cols,
+            std::mem::take(&mut active_update_rows),
+        );
+    }
+
+    let can_batch_delete = !guards_keyless_predicates
+        && options.table_meta.primary_keys.len() == 1
+        && matches!(
+            options.database_type,
+            Some(DatabaseType::Mysql | DatabaseType::Postgres | DatabaseType::Sqlite)
+        );
+    let mut delete_predicates = Vec::new();
+    for row_index in &options.deleted_rows {
+        let Some(row) = options.rows.get(*row_index) else {
+            continue;
+        };
+        let mut predicate = build_primary_key_predicate(
+            options.database_type,
+            &options.table_meta.primary_keys,
+            &save_columns,
+            row,
+            column_info,
+            options.identifier_quote.as_deref(),
+        );
+        let guarded_lob =
+            append_oceanbase_lob_save_guards(options, &save_columns, row, 0..save_columns.len(), &mut predicate.sql);
+        if guarded_lob {
+            predicate.plain = None;
+        }
+        guard_predicate(&predicate.sql, &mut guarded_predicates);
+        if can_batch_delete && !guarded_lob {
+            delete_predicates.push(predicate);
+        } else {
+            let statement = data_grid_delete_sql(options.database_type, &table, &predicate.sql);
+            statements.push(data_grid_save_statement(options.database_type, statement, guarded_lob, bound_statements));
+        }
+    }
+    if !delete_predicates.is_empty() {
+        push_mysql_key_predicate_batches(&mut statements, &format!("DELETE FROM {table} WHERE "), delete_predicates);
+    }
+
+    let can_batch_insert = matches!(
+        options.database_type,
+        Some(
+            DatabaseType::Mysql
+                | DatabaseType::Postgres
+                | DatabaseType::Sqlite
+                | DatabaseType::StarRocks
+                | DatabaseType::DuckDb
+                | DatabaseType::ClickHouse
+        )
+    );
+    let insert_batch_limit = batch_size.clamp(2, 500);
+    let mut active_insert_cols: Option<Vec<String>> = None;
+    let mut active_insert_tuples: Vec<String> = Vec::new();
+
+    for row in &options.new_rows {
+        if options.database_type == Some(DatabaseType::Hive) {
+            if let Some(statement) = build_hive_values_insert(options, &table, &save_columns, row, true, true) {
+                statements.push(data_grid_statement(options.database_type, statement));
+            }
+            continue;
+        }
+        let insert_pairs: Vec<(&str, &Value)> = save_columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| Some((column.as_deref()?, row.get(index).unwrap_or(&Value::Null))))
+            .filter(|(column, value)| {
+                let column_info = column_info_for(column_info, column);
+                !column_info.is_some_and(is_auto_generated_column) || !grid_value_is_empty(value)
+            })
+            .filter(|(column, _)| {
+                !is_grid_insert_omitted_column(
+                    options.database_type,
+                    column_info_for(column_info, column),
+                    Some(column),
+                    false,
+                )
+            })
+            .filter(|(_, value)| starrocks || !value.is_null())
+            .collect();
+        if insert_pairs.is_empty() {
+            if let Some(cols) = active_insert_cols.take() {
+                flush_batched_multi_row_inserts(
+                    &mut statements,
+                    options.database_type,
+                    &table,
+                    &cols,
+                    std::mem::take(&mut active_insert_tuples),
+                );
+            }
+            if options.database_type == Some(DatabaseType::Mysql) {
+                statements
+                    .push(data_grid_statement(options.database_type, format!("INSERT INTO {table} () VALUES ()")));
+            } else if options.database_type == Some(DatabaseType::Firebird) {
+                statements
+                    .push(data_grid_statement(options.database_type, format!("INSERT INTO {table} DEFAULT VALUES")));
+            }
+            continue;
+        }
+        let cols_quoted: Vec<String> = insert_pairs
+            .iter()
+            .map(|(column, _)| data_grid_identifier(options.database_type, column, options.identifier_quote.as_deref()))
+            .collect();
+        let values = insert_pairs
+            .iter()
+            .map(|(column, value)| {
+                if starrocks && value.is_null() {
+                    let info = column_info_for(column_info, column);
+                    let default = info.and_then(|info| info.column_default.as_deref());
+                    if let Some(default) = default {
+                        let normalized = default
+                            .chars()
+                            .filter(|ch| !ch.is_ascii_whitespace())
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        let mut expression = normalized.as_str();
+                        while let Some(inner) = expression.strip_prefix('(').and_then(|value| value.strip_suffix(')')) {
+                            expression = inner;
+                        }
+                        match expression {
+                            "uuid()" => return "uuid()".to_string(),
+                            "uuid_numeric()" => return "uuid_numeric()".to_string(),
+                            _ => {}
+                        }
+                    } else if info.is_some_and(|info| info.is_nullable) {
+                        return "NULL".to_string();
+                    }
+                    return "DEFAULT".to_string();
+                }
+                format_grid_save_sql_literal(
+                    value,
+                    options.database_type,
+                    column_info_for(column_info, column),
+                    options.identifier_quote.as_deref(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        if can_batch_insert {
+            let should_flush = active_insert_cols.as_ref().is_some_and(|cols| cols != &cols_quoted)
+                || active_insert_tuples.len() >= insert_batch_limit;
+            if should_flush {
+                if let Some(cols) = active_insert_cols.take() {
+                    flush_batched_multi_row_inserts(
+                        &mut statements,
+                        options.database_type,
+                        &table,
+                        &cols,
+                        std::mem::take(&mut active_insert_tuples),
+                    );
+                }
+            }
+            if active_insert_cols.is_none() {
+                active_insert_cols = Some(cols_quoted);
+            }
+            active_insert_tuples.push(format!("({values})"));
+        } else {
+            let columns = cols_quoted.join(", ");
+            statements.push(data_grid_save_statement(
+                options.database_type,
+                if options.database_type == Some(DatabaseType::Transwarp) {
+                    format!("INSERT INTO {table} ({columns}) SELECT {values}")
+                } else {
+                    format!("INSERT INTO {table} ({columns}) VALUES ({values})")
+                },
+                false,
+                bound_statements,
+            ));
+        }
+    }
+    if let Some(cols) = active_insert_cols.take() {
+        flush_batched_multi_row_inserts(
+            &mut statements,
+            options.database_type,
+            &table,
+            &cols,
+            std::mem::take(&mut active_insert_tuples),
+        );
     }
 
     keyless_guards.extend(guarded_predicates.into_iter().map(|predicate| DataGridSaveGuard {
@@ -14543,6 +15227,207 @@ mod tests {
         assert_eq!(
             prep.steps[2].primary_sql.as_deref(),
             Some("UPDATE \"public\".\"users\" SET \"name\" = 'Bob', \"note\" = 'new' WHERE \"id\" = 2;")
+        );
+    }
+
+    #[test]
+    fn batched_save_merges_case_updates_in_deletes_and_multi_row_inserts() {
+        let prep = prepare_data_grid_save_batched(
+            DataGridSaveStatementOptions {
+                database_type: Some(DatabaseType::Mysql),
+                identifier_quote: None,
+                server_version: None,
+                table_meta: DataGridTableMeta {
+                    table_name: "orders".to_string(),
+                    schema: None,
+                    catalog: None,
+                    database: None,
+                    primary_keys: vec!["id".to_string()],
+                    columns: None,
+                },
+                columns: vec!["id".to_string(), "status".to_string()],
+                source_columns: None,
+                rows: vec![
+                    vec![json!(1), json!("old")],
+                    vec![json!(2), json!("old")],
+                    vec![json!(3), json!("del")],
+                    vec![json!(4), json!("del")],
+                ],
+                dirty_rows: vec![
+                    (0, vec![(1, json!("paid"))]),
+                    (1, vec![(1, json!("shipped"))]),
+                ],
+                deleted_rows: vec![2, 3],
+                new_rows: vec![
+                    vec![json!(5), json!("new1")],
+                    vec![json!(6), json!("new2")],
+                ],
+                include_database_name: false,
+            },
+            None,
+            100,
+        );
+
+        assert!(prep.validation_error.is_none());
+        assert_eq!(prep.statements.len(), 3);
+        assert_eq!(
+            prep.statements[0],
+            "UPDATE `orders` SET `status` = CASE `id` WHEN 1 THEN 'paid' WHEN 2 THEN 'shipped' ELSE `status` END WHERE `id` IN (1, 2);"
+        );
+        assert_eq!(prep.statements[1], "DELETE FROM `orders` WHERE `id` IN (3, 4);");
+        assert_eq!(
+            prep.statements[2],
+            "INSERT INTO `orders` (`id`, `status`) VALUES (5, 'new1'), (6, 'new2');"
+        );
+    }
+
+    #[test]
+    fn batched_upsert_merges_mysql_on_duplicate_key_and_pg_on_conflict() {
+        let mysql = prepare_data_grid_upsert_steps_batched(
+            DataGridSaveStatementOptions {
+                database_type: Some(DatabaseType::Mysql),
+                identifier_quote: None,
+                server_version: None,
+                table_meta: DataGridTableMeta {
+                    table_name: "users".to_string(),
+                    schema: None,
+                    catalog: None,
+                    database: None,
+                    primary_keys: vec!["id".to_string()],
+                    columns: None,
+                },
+                columns: vec!["id".to_string(), "name".to_string()],
+                source_columns: None,
+                rows: vec![vec![json!(9), json!("Del1")], vec![json!(10), json!("Del2")]],
+                dirty_rows: vec![],
+                deleted_rows: vec![0, 1],
+                new_rows: vec![vec![json!(1), json!("Alice")], vec![json!(2), json!("Bob")]],
+                include_database_name: false,
+            },
+            None,
+            100,
+        );
+        assert!(mysql.validation_error.is_none());
+        assert_eq!(mysql.steps.len(), 2);
+        assert_eq!(mysql.steps[0].primary_sql.as_deref(), Some("DELETE FROM `users` WHERE `id` IN (9, 10);"));
+        assert_eq!(
+            mysql.steps[1].primary_sql.as_deref(),
+            Some("INSERT INTO `users` (`id`, `name`) VALUES (1, 'Alice'), (2, 'Bob') ON DUPLICATE KEY UPDATE `name` = VALUES(`name`);")
+        );
+        assert!(mysql.steps[1].exists_sql.is_none());
+        assert!(mysql.steps[1].fallback_insert_sql.is_none());
+
+        let pg = prepare_data_grid_upsert_steps_batched(
+            DataGridSaveStatementOptions {
+                database_type: Some(DatabaseType::Postgres),
+                identifier_quote: None,
+                server_version: None,
+                table_meta: DataGridTableMeta {
+                    table_name: "users".to_string(),
+                    schema: Some("public".to_string()),
+                    catalog: None,
+                    database: None,
+                    primary_keys: vec!["id".to_string()],
+                    columns: None,
+                },
+                columns: vec!["id".to_string(), "name".to_string()],
+                source_columns: None,
+                rows: vec![],
+                dirty_rows: vec![],
+                deleted_rows: vec![],
+                new_rows: vec![vec![json!(1), json!("Alice")], vec![json!(2), json!("Bob")]],
+                include_database_name: false,
+            },
+            None,
+            100,
+        );
+        assert!(pg.validation_error.is_none());
+        assert_eq!(pg.steps.len(), 1);
+        assert_eq!(
+            pg.steps[0].primary_sql.as_deref(),
+            Some("INSERT INTO \"public\".\"users\" (\"id\", \"name\") VALUES (1, 'Alice'), (2, 'Bob') ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\";")
+        );
+    }
+
+    #[test]
+    fn batched_upsert_uses_default_for_not_null_defaulted_columns_and_avoids_insert_ignore() {
+        let mysql_defaults = prepare_data_grid_upsert_steps_batched(
+            DataGridSaveStatementOptions {
+                database_type: Some(DatabaseType::Mysql),
+                identifier_quote: None,
+                server_version: None,
+                table_meta: DataGridTableMeta {
+                    table_name: "orders".to_string(),
+                    schema: None,
+                    catalog: None,
+                    database: None,
+                    primary_keys: vec!["id".to_string()],
+                    columns: Some(vec![
+                        DataGridColumnInfo {
+                            name: "id".to_string(),
+                            data_type: "varchar(36)".to_string(),
+                            is_nullable: false,
+                            is_primary_key: true,
+                            collation: None,
+                            column_default: None,
+                            extra: None,
+                        },
+                        DataGridColumnInfo {
+                            name: "del_flg".to_string(),
+                            data_type: "tinyint".to_string(),
+                            is_nullable: false,
+                            is_primary_key: false,
+                            collation: None,
+                            column_default: Some("0".to_string()),
+                            extra: None,
+                        },
+                    ]),
+                },
+                columns: vec!["id".to_string(), "del_flg".to_string()],
+                source_columns: None,
+                rows: vec![],
+                dirty_rows: vec![],
+                deleted_rows: vec![],
+                new_rows: vec![vec![json!("o1"), json!(null)], vec![json!("o2"), json!(1)]],
+                include_database_name: false,
+            },
+            None,
+            100,
+        );
+        assert!(mysql_defaults.validation_error.is_none());
+        assert_eq!(
+            mysql_defaults.steps[0].primary_sql.as_deref(),
+            Some("INSERT INTO `orders` (`id`, `del_flg`) VALUES ('o1', DEFAULT), ('o2', 1) ON DUPLICATE KEY UPDATE `del_flg` = VALUES(`del_flg`);")
+        );
+
+        let all_pk = prepare_data_grid_upsert_steps_batched(
+            DataGridSaveStatementOptions {
+                database_type: Some(DatabaseType::Mysql),
+                identifier_quote: None,
+                server_version: None,
+                table_meta: DataGridTableMeta {
+                    table_name: "user_roles".to_string(),
+                    schema: None,
+                    catalog: None,
+                    database: None,
+                    primary_keys: vec!["user_id".to_string(), "role_id".to_string()],
+                    columns: None,
+                },
+                columns: vec!["user_id".to_string(), "role_id".to_string()],
+                source_columns: None,
+                rows: vec![],
+                dirty_rows: vec![],
+                deleted_rows: vec![],
+                new_rows: vec![vec![json!(1), json!(2)]],
+                include_database_name: false,
+            },
+            None,
+            100,
+        );
+        assert!(all_pk.validation_error.is_none());
+        assert_eq!(
+            all_pk.steps[0].primary_sql.as_deref(),
+            Some("INSERT INTO `user_roles` (`user_id`, `role_id`) VALUES (1, 2) ON DUPLICATE KEY UPDATE `user_id` = VALUES(`user_id`);")
         );
     }
 }

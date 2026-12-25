@@ -102,9 +102,10 @@ describe("Test Sheet Full Sync to DB (Update-or-Insert in Single Transaction)", 
     sheetStore.addNewRow(session.id, usersSec.id, [null, "Dave"]);
 
     // facilities has NO edits at all (0 dirty changes), yet Full Sync still counts it!
-    expect(sectionFullSyncRowCount(usersSec)).toEqual({ activeRows: 3, deletes: 1, total: 4 });
+    // Full Sync is pure Upsert: never emits DELETE statements.
+    expect(sectionFullSyncRowCount(usersSec)).toEqual({ activeRows: 3, deletes: 0, total: 3 });
     expect(sectionFullSyncRowCount(facSec)).toEqual({ activeRows: 1, deletes: 0, total: 1 });
-    expect(sessionTotalFullSyncCount(session)).toBe(5);
+    expect(sessionTotalFullSyncCount(session)).toBe(4);
 
     vi.mocked(api.prepareDataGridUpsertSteps).mockImplementation(async (options) => ({
       steps: [
@@ -124,8 +125,8 @@ describe("Test Sheet Full Sync to DB (Update-or-Insert in Single Transaction)", 
     expect(plan.mode).toBe("full-sync");
     expect(plan.hasValidationError).toBe(false);
     expect(plan.sections).toHaveLength(2);
-    // users has 1 delete + 3 active rows (1 untouched + 1 edited + 1 new with auto-PK=4)
-    expect(plan.sections[0]!.upsertSteps).toHaveLength(4);
+    // users has 0 deletes + 3 active rows (1 untouched + 1 edited + 1 new with auto-PK=4)
+    expect(plan.sections[0]!.upsertSteps).toHaveLength(3);
     expect(plan.sections[0]!.generatedPkEdits).toEqual({ 0: { 0: 4 } });
     // facilities untouched row still included!
     expect(plan.sections[1]!.upsertSteps).toHaveLength(1);
@@ -133,23 +134,26 @@ describe("Test Sheet Full Sync to DB (Update-or-Insert in Single Transaction)", 
     vi.mocked(api.executeUpsertInTransaction).mockResolvedValue({
       columns: [],
       rows: [],
-      affected_rows: 5,
+      affected_rows: 4,
       execution_time_ms: 8,
     });
 
     const outcome = await sheetStore.commitImport(session.id, plan);
-    expect(outcome.affectedRows).toBe(5);
+    expect(outcome.affectedRows).toBe(4);
     expect(api.executeUpsertInTransaction).toHaveBeenCalledTimes(1);
     const txSteps = vi.mocked(api.executeUpsertInTransaction).mock.calls[0]![2];
-    expect(txSteps).toHaveLength(5);
+    expect(txSteps).toHaveLength(4);
+    expect(txSteps.every((step) => !step.primarySql?.startsWith("DELETE"))).toBe(true);
 
-    // Auto-generated PK echoed back & highlighted, baseline stays intact
+    // Auto-generated PK echoed back & highlighted, baseline & deletedRows stay intact (since Full Sync never deletes)
     expect(usersSec.workingRows).toEqual([
       [1, "Alice"],
       [2, "Bob-Edited"],
+      [3, "Carol"],
       [4, "Dave"],
     ]);
-    expect(usersSec.cellStyles[2]?.[0]).toEqual({ backgroundColor: "#a7f3d0", bold: true });
+    expect(usersSec.deletedRows).toEqual([2]);
+    expect(usersSec.cellStyles[3]?.[0]).toEqual({ backgroundColor: "#a7f3d0", bold: true });
     expect(usersSec.baselineRows).toEqual([
       [1, "Alice"],
       [2, "Bob"],

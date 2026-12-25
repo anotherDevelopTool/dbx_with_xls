@@ -656,6 +656,7 @@ async fn serve() -> Result<(), String> {
         transfer_progress_channels: RwLock::new(HashMap::new()),
         table_import_channels: RwLock::new(HashMap::new()),
         sql_file_executions: RwLock::new(HashMap::new()),
+        tx_executions: RwLock::new(HashMap::new()),
         sql_file_failure_logs: Default::default(),
         managed_sql_previews: Default::default(),
         nacos_imports: RwLock::new(HashMap::new()),
@@ -927,6 +928,8 @@ async fn serve() -> Result<(), String> {
         .route("/query/execute-script", post(routes::query::execute_script))
         .route("/query/execute-in-transaction", post(routes::query::execute_in_transaction))
         .route("/query/execute-upsert-in-transaction", post(routes::query::execute_upsert_in_transaction))
+        .route("/query/tx-progress/{executionId}", get(routes::query::tx_progress))
+        .route("/query/tx-cancel", post(routes::query::cancel_tx_execution))
         .route("/query/excel-com-export", post(routes::query::excel_com_export))
         .route("/query/excel-com-read", post(routes::query::excel_com_read))
         .route("/query/execute-script-2pc", post(routes::query::execute_script_with_2pc))

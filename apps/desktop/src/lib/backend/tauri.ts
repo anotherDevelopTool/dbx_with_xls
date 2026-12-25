@@ -2474,7 +2474,17 @@ export async function executeScriptWith2pc(connectionId: string, database: strin
   });
 }
 
-export async function executeInTransaction(connectionId: string, database: string, statements: string[], schema?: string, catalog?: string, boundStatements?: BlobBoundStatement[]): Promise<QueryResult> {
+export interface TransactionExecutionProgress {
+  executionId: string;
+  status: "running" | "completed" | "cancelled" | "error";
+  completedSteps: number;
+  totalSteps: number;
+  affectedRows: number;
+  elapsedMs: number;
+  message?: string;
+}
+
+export async function executeInTransaction(connectionId: string, database: string, statements: string[], schema?: string, catalog?: string, boundStatements?: BlobBoundStatement[], executionId?: string): Promise<QueryResult> {
   return invoke("execute_in_transaction", {
     connectionId,
     database,
@@ -2482,17 +2492,32 @@ export async function executeInTransaction(connectionId: string, database: strin
     schema,
     catalog,
     boundStatements,
+    executionId,
   });
 }
 
-export async function executeUpsertInTransaction(connectionId: string, database: string, steps: DataGridUpsertStep[], schema?: string, catalog?: string): Promise<QueryResult> {
+export async function executeUpsertInTransaction(connectionId: string, database: string, steps: DataGridUpsertStep[], schema?: string, catalog?: string, executionId?: string): Promise<QueryResult> {
   return invoke("execute_upsert_in_transaction", {
     connectionId,
     database,
     steps,
     schema,
     catalog,
+    executionId,
   });
+}
+
+export async function cancelTxExecution(executionId: string): Promise<boolean> {
+  return invoke("cancel_tx_execution", { executionId });
+}
+
+export async function onTxProgress(executionId: string, callback: (progress: TransactionExecutionProgress) => void): Promise<() => void> {
+  const unlisten = await listen<TransactionExecutionProgress>("tx_progress", (event) => {
+    if (event.payload?.executionId === executionId) {
+      callback(event.payload);
+    }
+  });
+  return unlisten;
 }
 
 export interface ExcelComExportColumn {
@@ -2991,12 +3016,12 @@ export interface DataGridUpsertPreparation {
   executionSchema?: string;
 }
 
-export async function prepareDataGridSave(options: DataGridSaveStatementOptions, driverProfile?: string): Promise<DataGridSavePreparation> {
-  return invoke("prepare_data_grid_save", { options, driverProfile });
+export async function prepareDataGridSave(options: DataGridSaveStatementOptions, driverProfile?: string, batchSize?: number): Promise<DataGridSavePreparation> {
+  return invoke("prepare_data_grid_save", { options, driverProfile, batchSize });
 }
 
-export async function prepareDataGridUpsertSteps(options: DataGridSaveStatementOptions, driverProfile?: string): Promise<DataGridUpsertPreparation> {
-  return invoke("prepare_data_grid_upsert_steps", { options, driverProfile });
+export async function prepareDataGridUpsertSteps(options: DataGridSaveStatementOptions, driverProfile?: string, batchSize?: number): Promise<DataGridUpsertPreparation> {
+  return invoke("prepare_data_grid_upsert_steps", { options, driverProfile, batchSize });
 }
 
 export async function extractDataGridSelection(request: DataGridExtractRequest): Promise<DataGridExtractResult> {

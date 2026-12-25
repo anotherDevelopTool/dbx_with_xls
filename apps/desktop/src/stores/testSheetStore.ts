@@ -32,7 +32,7 @@ import { connectionQueryExecutionSchema, connectionUsesDatabaseObjectTreeMode, e
 import { uuid } from "@/lib/common/utils";
 import { buildDisplayedRowsForDiff, cellsEqual, computeTestSheetSectionDiff } from "@/lib/testSheet/testSheetDiff";
 import { applyDateDeltaToCell, type DateTimeDelta } from "@/lib/testSheet/testSheetDate";
-import { executeTestSheetFullSyncPlan, executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount } from "@/lib/testSheet/testSheetImport";
+import { executeTestSheetFullSyncPlan, executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount, type TestSheetCommitExecutionOptions } from "@/lib/testSheet/testSheetImport";
 import { getSectionPrimaryKeyColumnIndexes, getSectionVisibleColumnIndexes, mergeTestSheetCellStyle, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle, resolveSectionVisualRow } from "@/lib/testSheet/testSheetSelection";
 import { computeDefaultHiddenColumnIndexes, deriveTestSheetStatementTitle, extractTestSheetStatements } from "@/lib/testSheet/testSheetSql";
 import type { ColumnInfo, ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
@@ -1034,6 +1034,30 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     }
   }
 
+  const NON_TEXT_EMPTY_AS_NULL_RE = /\b(int|integer|bigint|smallint|tinyint|mediumint|decimal|numeric|float|double|real|bit|bool|boolean|date|datetime|timestamp|time|year|json|jsonb)\b/i;
+  const NUMERIC_PASTE_TYPE_RE = /\b(int|integer|bigint|smallint|tinyint|mediumint|decimal|numeric|float|double|real)\b/i;
+
+  function normalizePastedCellValue(section: TestSheetSection, colIndex: number, raw: CellValue | undefined): CellValue {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw !== "string") return raw;
+    const trimmed = raw.trim();
+    if (trimmed.toUpperCase() === "NULL") return null;
+    const colMeta = section.editability.tableMeta?.columns?.find((c) => c.name.toLowerCase() === (section.editability.sourceColumns?.[colIndex] ?? section.columns[colIndex] ?? "").toLowerCase());
+    const typeText = `${colMeta?.data_type ?? ""} ${section.columnTypes[colIndex] ?? ""} ${section.columnTypeLabels?.[colIndex] ?? ""}`;
+    if (trimmed === "" && NON_TEXT_EMPTY_AS_NULL_RE.test(typeText)) {
+      return null;
+    }
+    if (NUMERIC_PASTE_TYPE_RE.test(typeText) && /^-?\d+(\.\d+)?$/.test(trimmed)) {
+      // Preserve leading-zero strings or >15-digit BigInt/Snowflake IDs as strings to avoid precision loss.
+      const integerPart = trimmed.replace(/^-/, "").split(".")[0] ?? "";
+      if (!(integerPart.length > 1 && integerPart.startsWith("0")) && integerPart.length <= 15) {
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed)) return parsed;
+      }
+    }
+    return raw;
+  }
+
   function pasteMatrix(sessionId: string, sectionId: string, startVisualRow: number, startColIndex: number, matrix: CellValue[][], visibleColIndexes: number[]): number {
     const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
     if (!section || !section.editability.editable || matrix.length === 0) return 0;
@@ -1051,7 +1075,8 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       for (let c = 0; c < values.length; c += 1) {
         const targetColIdx = visibleColIndexes[startVisColIdx + c];
         if (targetColIdx === undefined) break;
-        setVisualCellValue(section, targetVisualRow, targetColIdx, values[c] ?? null);
+        const normalized = normalizePastedCellValue(section, targetColIdx, values[c]);
+        setVisualCellValue(section, targetVisualRow, targetColIdx, normalized);
         applied += 1;
       }
     }
@@ -1779,12 +1804,12 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     }
   }
 
-  async function commitImport(sessionId: string, plan: TestSheetImportPlan): Promise<{ affectedRows: number }> {
+  async function commitImport(sessionId: string, plan: TestSheetImportPlan, options?: TestSheetCommitExecutionOptions): Promise<{ affectedRows: number }> {
     const session = sessions.value[sessionId];
     if (!session) throw new Error("Test Sheet session not found.");
     session.isImporting = true;
     try {
-      const outcome = plan.mode === "full-sync" ? await executeTestSheetFullSyncPlan(session, plan) : await executeTestSheetImportPlan(session, plan);
+      const outcome = plan.mode === "full-sync" ? await executeTestSheetFullSyncPlan(session, plan, options) : await executeTestSheetImportPlan(session, plan, options);
       const committedIds = new Set(plan.sections.map((sec) => sec.sectionId));
       for (const section of session.sections) {
         if (!committedIds.has(section.id)) continue;
@@ -1797,8 +1822,27 @@ export const useTestSheetStore = defineStore("testSheet", () => {
             row[Number(colKey)] = value;
           }
         }
-        // Remove deleted rows (descending index order) and keep styles aligned.
-        const deletedSet = new Set(section.deletedRows);
+        const sectionPlan = plan.sections.find((secPlan) => secPlan.sectionId === section.id);
+        // Echo auto-generated PKs for workingRows (Full Sync) before remapping deleted rows.
+        if (sectionPlan?.generatedWorkingPkEdits) {
+          for (const [rowKey, cols] of Object.entries(sectionPlan.generatedWorkingPkEdits)) {
+            const rowIdx = Number(rowKey);
+            const row = section.workingRows[rowIdx];
+            if (!row) continue;
+            if (!section.cellStyles[rowIdx]) section.cellStyles[rowIdx] = {};
+            for (const [colKey, pkVal] of Object.entries(cols)) {
+              const colIdx = Number(colKey);
+              row[colIdx] = pkVal;
+              section.cellStyles[rowIdx][colIdx] = {
+                ...section.cellStyles[rowIdx][colIdx],
+                backgroundColor: "#a7f3d0",
+                bold: true,
+              };
+            }
+          }
+        }
+        // Remove deleted rows (descending index order) and keep styles aligned (skip in full-sync pure-Upsert mode).
+        const deletedSet = plan.mode === "full-sync" ? new Set<number>() : new Set(section.deletedRows);
         const remappedStyles: Record<number, Record<number, TestSheetCellStyle>> = {};
         const nextWorkingRows: CellValue[][] = [];
         section.workingRows.forEach((row, idx) => {
@@ -1811,7 +1855,6 @@ export const useTestSheetStore = defineStore("testSheet", () => {
           }
         });
         section.workingRows = nextWorkingRows;
-        const sectionPlan = plan.sections.find((secPlan) => secPlan.sectionId === section.id);
         // Append inserted rows (with any auto-generated PKs echoed back) and highlight generated PK cells.
         section.newRows.forEach((row, idx) => {
           const newIdx = section.workingRows.length;
@@ -1837,7 +1880,9 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         section.cellStyles = remappedStyles;
         // Clear pending edits while keeping baselineRows intact as requested.
         section.dirtyRows = {};
-        section.deletedRows = [];
+        if (plan.mode !== "full-sync") {
+          section.deletedRows = [];
+        }
         section.newRows = [];
         section.newRowStyles = {};
         reapplySectionSort(section);
