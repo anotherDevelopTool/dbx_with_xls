@@ -4182,40 +4182,29 @@ export const useQueryStore = defineStore("query", () => {
   }
 
   function openTestSheetTab(options: { sessionId: string; sourceTab: QueryTab; title: string }): string {
-    const existing = tabs.value.find((tab) => tab.mode === "test-sheet" && tab.testSheetSessionId === options.sessionId);
-    if (existing) {
-      existing.title = options.title;
-      existing.connectionId = options.sourceTab.connectionId;
-      existing.database = options.sourceTab.database;
-      existing.schema = options.sourceTab.schema;
-      existing.catalog = options.sourceTab.catalog;
-      switchTab(existing.id);
-      return existing.id;
-    }
-
-    const tab: QueryTab = {
-      id: uuid(),
-      title: options.title,
-      customTitle: true,
-      connectionId: options.sourceTab.connectionId,
-      database: options.sourceTab.database,
-      schema: options.sourceTab.schema,
-      catalog: options.sourceTab.catalog,
-      sql: "",
-      isExecuting: false,
-      isCancelling: false,
-      isExplaining: false,
-      mode: "test-sheet",
-      testSheetSessionId: options.sessionId,
-    };
-    return registerOpenTab(tab, { insertAfterTabId: options.sourceTab.id });
+    const target = tabs.value.find((tab) => tab.id === options.sourceTab.id) ?? options.sourceTab;
+    target.activeTestSheetSessionId = options.sessionId;
+    switchTab(target.id);
+    return target.id;
   }
 
-  function activateTestSheetTab(sessionId: string): boolean {
-    const existing = tabs.value.find((tab) => tab.mode === "test-sheet" && tab.testSheetSessionId === sessionId);
-    if (!existing) return false;
-    switchTab(existing.id);
-    return true;
+  function closeActiveTestSheetOverlay(tabId: string) {
+    const target = tabs.value.find((tab) => tab.id === tabId);
+    if (target) {
+      target.activeTestSheetSessionId = null;
+    }
+  }
+
+  function activateTestSheetTab(sessionId: string, sourceTabId?: string): boolean {
+    const owner = (sourceTabId ? tabs.value.find((tab) => tab.id === sourceTabId) : undefined) ?? tabs.value.find((tab) => tab.activeTestSheetSessionId === sessionId || tab.testSheetSessionId === sessionId);
+    if (owner) {
+      if (owner.mode === "query") {
+        owner.activeTestSheetSessionId = sessionId;
+      }
+      switchTab(owner.id);
+      return true;
+    }
+    return false;
   }
 
   function openDatabaseBrowser(connectionId: string) {
@@ -12671,6 +12660,7 @@ export const useQueryStore = defineStore("query", () => {
     getResourceLifecycleDiagnostics: () => resourceLifecycleDiagnostics(tabs.value),
     notifyConnectionMayBeLost,
     openTestSheetTab,
+    closeActiveTestSheetOverlay,
     activateTestSheetTab,
   };
 });

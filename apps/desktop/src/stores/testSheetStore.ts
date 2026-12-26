@@ -518,6 +518,7 @@ async function resolveStatementExecutionAndEditability(
 export const useTestSheetStore = defineStore("testSheet", () => {
   const sessions = ref<Record<string, TestSheetSession>>({});
   const sourceTabToSessionId = ref<Record<string, string>>({});
+  const sourceTabSessionIds = ref<Record<string, string[]>>({});
   const activeSelection = ref<TestSheetActiveSelection | null>(null);
   const sectionHistory = ref<Record<string, { past: SectionUndoSnapshot[]; future: SectionUndoSnapshot[] }>>({});
 
@@ -687,9 +688,15 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     return sessionId ? sessions.value[sessionId] : undefined;
   }
 
+  function getSessionsForSourceTab(sourceTabId: string | undefined): TestSheetSession[] {
+    if (!sourceTabId) return [];
+    const ids = sourceTabSessionIds.value[sourceTabId] ?? [];
+    return ids.map((id) => sessions.value[id]).filter((s): s is TestSheetSession => Boolean(s));
+  }
+
   function getTotalDirtyCountForSourceTab(sourceTabId: string | undefined): number {
-    const session = getSessionForSourceTab(sourceTabId);
-    return session ? sessionTotalChangeCount(session) : 0;
+    const list = getSessionsForSourceTab(sourceTabId);
+    return list.reduce((acc, s) => acc + sessionTotalChangeCount(s), 0);
   }
 
   function setViewMode(sessionId: string, mode: TestSheetViewMode) {
@@ -1391,19 +1398,25 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     const statements = extractTestSheetStatements(sql, effectiveDbType);
     if (statements.length === 0) return null;
 
-    const existingSessionId = sourceTabToSessionId.value[sourceTabId];
-    const existingSession = existingSessionId ? sessions.value[existingSessionId] : undefined;
-    const sessionId = existingSession ? existingSessionId! : uuid();
+    const normalizedSqlKey = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    const existingIds = sourceTabSessionIds.value[sourceTabId] ?? [];
+    const matchedExistingId = existingIds.find((id) => {
+      const s = sessions.value[id];
+      return s && (s.sourceSql ?? "").replace(/\s+/g, " ").trim().toLowerCase() === normalizedSqlKey;
+    });
+    const existingSession = matchedExistingId ? sessions.value[matchedExistingId] : undefined;
+    const sessionId = existingSession ? existingSession.id : uuid();
     const pageSize = normalizeTestSheetPageSize(pageSizeOverride ?? existingSession?.pageSize);
     const executionDatabase = sourceTab.database || conn.database || "";
     const executionSchema = connectionQueryExecutionSchema(conn, executionDatabase, sourceTab.schema, false);
     const startedAt = Date.now();
+    const derivedTitle = statements.length === 1 ? statements[0]!.title : `${sourceTab.title || sourceTab.database || conn.name} (${statements.length})`;
 
     const rawSession: TestSheetSession = {
       id: sessionId,
       sourceTabId: sourceTab.id,
-      sourceTitle: sourceTab.title || sourceTab.database || conn.name,
-      sourceSql: sourceTab.sql,
+      sourceTitle: derivedTitle,
+      sourceSql: sql,
       connectionId: sourceTab.connectionId,
       database: executionDatabase,
       schema: executionSchema,
@@ -1427,6 +1440,9 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     };
     sessions.value[sessionId] = rawSession;
     sourceTabToSessionId.value[sourceTabId] = sessionId;
+    if (!existingIds.includes(sessionId)) {
+      sourceTabSessionIds.value[sourceTabId] = [...existingIds, sessionId];
+    }
     cancelledExportSessions.delete(sessionId);
     activeExportExecutionIds.delete(sessionId);
     const session = sessions.value[sessionId]!;
@@ -1906,8 +1922,22 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       for (const sec of session.sections) {
         delete sectionHistory.value[sec.id];
       }
-      if (sourceTabToSessionId.value[session.sourceTabId] === sessionId) {
-        delete sourceTabToSessionId.value[session.sourceTabId];
+      const list = (sourceTabSessionIds.value[session.sourceTabId] ?? []).filter((id) => id !== sessionId);
+      if (list.length > 0) {
+        sourceTabSessionIds.value[session.sourceTabId] = list;
+        if (sourceTabToSessionId.value[session.sourceTabId] === sessionId) {
+          sourceTabToSessionId.value[session.sourceTabId] = list[list.length - 1]!;
+        }
+      } else {
+        delete sourceTabSessionIds.value[session.sourceTabId];
+        if (sourceTabToSessionId.value[session.sourceTabId] === sessionId) {
+          delete sourceTabToSessionId.value[session.sourceTabId];
+        }
+      }
+      const queryStore = useQueryStore();
+      const ownerTab = queryStore.tabs.find((t) => t.id === session.sourceTabId);
+      if (ownerTab && ownerTab.activeTestSheetSessionId === sessionId) {
+        ownerTab.activeTestSheetSessionId = null;
       }
     }
     clearActiveSelection(sessionId);
@@ -2448,9 +2478,11 @@ export const useTestSheetStore = defineStore("testSheet", () => {
   return {
     sessions,
     sourceTabToSessionId,
+    sourceTabSessionIds,
     activeSelection,
     getSession,
     getSessionForSourceTab,
+    getSessionsForSourceTab,
     getTotalDirtyCountForSourceTab,
     setActiveSelection,
     clearActiveSelection,

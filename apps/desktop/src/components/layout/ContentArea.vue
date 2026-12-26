@@ -159,6 +159,7 @@ const NacosDashboard = defineAsyncComponent(() => import("@/components/nacos/Nac
 const DoltVersionControl = defineAsyncComponent(() => import("@/components/dolt/DoltVersionControl.vue"));
 const DatabaseSearchPanel = defineAsyncComponent(() => import("@/components/search/DatabaseSearchPanel.vue"));
 const TestSheetWorkspace = defineAsyncComponent(() => import("@/components/test-sheet/TestSheetWorkspace.vue"));
+const TestSheetFloatingSwitcher = defineAsyncComponent(() => import("@/components/test-sheet/TestSheetFloatingSwitcher.vue"));
 const DatabaseBrowser = defineAsyncComponent(() => import("@/components/objects/DatabaseBrowser.vue"));
 const ObjectBrowser = defineAsyncComponent(() => import("@/components/objects/ObjectBrowser.vue"));
 const TableStructureEditor = defineAsyncComponent(() => import("@/components/structure/TableStructureEditor.vue"));
@@ -180,6 +181,7 @@ const ExplainPlanViewer = defineAsyncComponent(() => import("@/components/explai
 const QueryChart = defineAsyncComponent(() => import("@/components/chart/QueryChart.vue"));
 const GraphResultView = defineAsyncComponent(() => import("@/components/graph/GraphResultView.vue"));
 import { useQueryStore } from "@/stores/queryStore";
+import { useTestSheetStore } from "@/stores/testSheetStore";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useProductionSafetyStore } from "@/stores/productionSafetyStore";
 import type { ContentAreaSurfaceEmits, ContentAreaSurfaceProps } from "@/components/layout/querySurfaces";
@@ -322,6 +324,21 @@ const emit = defineEmits<ContentAreaSurfaceEmits & { toggleResultFullscreen: [bu
 const { t } = useI18n();
 const resultFullscreenLabel = computed(() => t(props.resultFullscreen ? "editor.exitFullscreenResultsPane" : "editor.fullscreenResultsPane"));
 const queryStore = useQueryStore();
+const testSheetStore = useTestSheetStore();
+
+const activeOpenTestSheetSessions = computed(() => {
+  if (props.activeTab.mode !== "query") return [];
+  return testSheetStore.getSessionsForSourceTab(props.activeTab.id);
+});
+
+function handleCloseFloatingTestSheetSession(id: string) {
+  const currentId = props.activeTab.activeTestSheetSessionId;
+  const siblings = activeOpenTestSheetSessions.value.filter((s) => s.id !== id);
+  testSheetStore.closeSession(id);
+  if (id === currentId && siblings.length > 0) {
+    queryStore.activateTestSheetTab(siblings[0].id, siblings[0].sourceTabId);
+  }
+}
 const connectionStore = useConnectionStore();
 const productionSafetyStore = useProductionSafetyStore();
 function updateStructureDraft(draft: TableStructureEditorDraft | undefined, originTabId?: string) {
@@ -2203,6 +2220,11 @@ function captureQueryEditorExecutionSnapshot() {
   return queryEditorRef.value?.captureExecutionSnapshot();
 }
 
+function captureQueryEditorCurrentStatementSql() {
+  if (!sourceSectionActive.value) return;
+  return queryEditorRef.value?.getCurrentStatementSql?.();
+}
+
 function requestQueryEditorExecuteInNewResultTab() {
   if (!sourceSectionActive.value) return false;
   return queryEditorRef.value?.requestExecuteInNewResultTab();
@@ -2379,6 +2401,7 @@ defineExpose({
   requestQueryEditorExecute,
   requestQueryEditorExecuteAll,
   captureQueryEditorExecutionSnapshot,
+  captureQueryEditorCurrentStatementSql,
   requestQueryEditorExecuteInNewResultTab,
   requestQueryEditorPreviewChanges,
   shouldBlockQueryEditorExecutionShortcut,
@@ -2400,7 +2423,7 @@ defineExpose({
 </script>
 
 <template>
-  <div class="production-session-shell flex flex-col min-h-0" :class="[resultOnly ? 'h-full' : 'flex-1', { 'production-session-shell--active': activeProductionContext.active }]">
+  <div class="production-session-shell relative flex flex-col min-h-0" :class="[resultOnly ? 'h-full' : 'flex-1', { 'production-session-shell--active': activeProductionContext.active }]">
     <OracleInvalidObjectsDialog
       v-if="!resultOnly && triggerDiagnosticContext && triggerDiagnosticConnection"
       :open="triggerDiagnosticOpen && triggerDiagnosticContext.originRevision === queryStore.oracleTriggerSourceState(triggerDiagnosticContext.originTabId)?.readVersion"
@@ -2417,9 +2440,24 @@ defineExpose({
       <span class="font-mono uppercase tracking-normal">{{ t("production.title") }}</span>
       <span v-if="productionSessionDetail" class="min-w-0 truncate rounded-md border border-red-500/25 bg-background/65 px-1.5 py-0.5 font-medium text-red-700 dark:text-red-200">{{ productionSessionDetail }}</span>
     </div>
-    <!-- Query mode: editor + results -->
+    <!-- Query mode: editor + results (or in-place Test Sheet overlay) -->
     <template v-if="activeTab.mode === 'query'">
-      <Splitpanes horizontal class="query-output-splitpanes flex-1 min-h-0 overflow-hidden" @resize="onResultsSplitResize" @resized="onResultsResized">
+      <!-- Single persistent floating Test Sheet switcher shared across SQL editor and all open Test Sheets -->
+      <TestSheetFloatingSwitcher
+        v-if="!resultOnly && activeOpenTestSheetSessions.length > 0"
+        :sessions="activeOpenTestSheetSessions"
+        :active-session-id="activeTab.activeTestSheetSessionId"
+        default-corner="bottom-right"
+        @select="(tsSession) => queryStore.activateTestSheetTab(tsSession.id, tsSession.sourceTabId)"
+        @close="handleCloseFloatingTestSheetSession"
+        @back-to-sql="queryStore.closeActiveTestSheetOverlay(activeTab.id)"
+      />
+      <template v-if="!resultOnly">
+        <div v-for="tsSession in activeOpenTestSheetSessions" :key="tsSession.id" v-show="activeTab.activeTestSheetSessionId === tsSession.id" class="flex flex-1 min-h-0 flex-col">
+          <TestSheetWorkspace :tab="activeTab" :session-id="tsSession.id" class="flex-1 min-h-0" />
+        </div>
+      </template>
+      <Splitpanes v-show="!activeTab.activeTestSheetSessionId" horizontal class="query-output-splitpanes flex-1 min-h-0 overflow-hidden" @resize="onResultsSplitResize" @resized="onResultsResized">
         <Pane v-if="!resultOnly" class="min-h-0" :size="editorPaneSize" :min-size="resultsPaneOpen ? 15 : 100">
           <div class="h-full flex flex-col relative">
             <div v-if="activeTab.ddlViewer" class="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b px-3 py-1">

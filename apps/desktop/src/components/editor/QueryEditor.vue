@@ -304,18 +304,32 @@ const liveFontSize = ref(settingsStore.editorSettings.fontSize);
 const gestureStartFontSize = ref(settingsStore.editorSettings.fontSize);
 const isGestureZooming = ref(false);
 
-const { pickerVisible, pickerCandidates, pickerActiveIndex, pickerAnchor, captureExecutionSnapshot, requestExecute, requestExecuteAll, requestExecuteInNewResultTab, onPickerActiveIndexChange, onPickerConfirm, closePicker, sqlExecutionSnapshotFromView, sqlExecutionSnapshotForRange } =
-  useQueryEditorExecution({
-    props,
-    view,
-    editorRef,
-    settingsStore,
-    executionViewportOwnership,
-    sqlStatementParameterOptions,
-    setPreviewRange,
-    emitExecutionRequest,
-    onExecute: (source) => emit("execute", source),
-  });
+const {
+  pickerVisible,
+  pickerCandidates,
+  pickerActiveIndex,
+  pickerAnchor,
+  captureExecutionSnapshot,
+  getCurrentStatementSql,
+  requestExecute,
+  requestExecuteAll,
+  requestExecuteInNewResultTab,
+  onPickerActiveIndexChange,
+  onPickerConfirm,
+  closePicker,
+  sqlExecutionSnapshotFromView,
+  sqlExecutionSnapshotForRange,
+} = useQueryEditorExecution({
+  props,
+  view,
+  editorRef,
+  settingsStore,
+  executionViewportOwnership,
+  sqlStatementParameterOptions,
+  setPreviewRange,
+  emitExecutionRequest,
+  onExecute: (source) => emit("execute", source),
+});
 
 const searchPanelRef = ref<InstanceType<typeof EditorSearchPanel>>();
 const gotoLinePanelRef = ref<InstanceType<typeof EditorGotoLinePanel>>();
@@ -3363,6 +3377,7 @@ defineExpose({
   requestExecuteInNewResultTab,
   requestPreviewChanges,
   captureExecutionSnapshot,
+  getCurrentStatementSql,
   pasteClipboardAsSqlInCondition,
   focusStatementRange,
   focusErrorPosition,

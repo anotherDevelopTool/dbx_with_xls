@@ -2828,6 +2828,8 @@ export interface QueryTab {
     | "database-search"
     | "test-sheet";
   testSheetSessionId?: string;
+  /** Active in-place Test Sheet overlay session displayed over this Query tab (null/undefined = SQL editor view). */
+  activeTestSheetSessionId?: string | null;
   pluginWorkbench?: {
     /** Host command that created this tab; distinct commands can share a workbench. */
     commandId?: string;

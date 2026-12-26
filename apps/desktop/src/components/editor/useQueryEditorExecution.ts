@@ -53,6 +53,21 @@ export function useQueryEditorExecution(options: QueryEditorExecutionOptions) {
     return sqlExecutionSnapshotFromView(currentView);
   }
 
+  function getCurrentStatementSql(): string | undefined {
+    const currentView = view.value;
+    if (!currentView) return undefined;
+    const sel = currentView.state.selection.main;
+    if (!sel.empty) {
+      const selected = currentView.state.sliceDoc(sel.from, sel.to).trim();
+      if (selected) return selected;
+    }
+    const doc = currentView.state.doc.toString();
+    if (!doc.trim()) return undefined;
+    const candidates = buildExecutionCandidates(doc, sel.head, props.databaseType, sqlStatementParameterOptions());
+    const preferred = candidates.find((c) => c.kind === "cursor") ?? candidates.find((c) => c.supportedKinds.includes("cursor")) ?? candidates[0];
+    return preferred?.sql?.trim() || doc.trim();
+  }
+
   function requestExecute(options: RequestExecuteOptions = {}) {
     if (props.isExecuting) return false;
     executionViewportOwnership.cancelPendingRequest();
@@ -207,6 +222,7 @@ export function useQueryEditorExecution(options: QueryEditorExecutionOptions) {
     pickerActiveIndex,
     pickerAnchor,
     captureExecutionSnapshot,
+    getCurrentStatementSql,
     requestExecute,
     requestExecuteAll,
     requestExecuteInNewResultTab,

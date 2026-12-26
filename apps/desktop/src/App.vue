@@ -1375,6 +1375,7 @@ provide(EDITOR_TOOLBAR_ACTIONS, {
   multiExecute: requestMultiDbExecute,
   previewChanges: requestActiveEditorPreviewChanges,
   testSheetExport: handleTestSheetExport,
+  testSheetExportCurrent: handleTestSheetExportCurrent,
   testSheetImport: handleTestSheetImport,
   testSheetDiff: handleTestSheetDiff,
   changeConnection: changeActiveConnection,
@@ -1407,6 +1408,17 @@ async function handleTestSheetExport(tabId: string) {
   const tab = queryStore.tabs.find((item) => item.id === tabId);
   if (!tab) return;
   const sql = contentAreaRef.value?.captureQueryEditorExecutionSnapshot?.(tabId)?.fullSql ?? tab.sql;
+  try {
+    await testSheetStore.exportFromQueryTab(tabId, sql);
+  } catch (error: unknown) {
+    toast(error instanceof Error ? error.message : String(error), 5000);
+  }
+}
+
+async function handleTestSheetExportCurrent(tabId: string) {
+  const tab = queryStore.tabs.find((item) => item.id === tabId);
+  if (!tab) return;
+  const sql = contentAreaRef.value?.captureQueryEditorCurrentStatementSql?.(tabId) ?? tab.sql;
   try {
     await testSheetStore.exportFromQueryTab(tabId, sql);
   } catch (error: unknown) {

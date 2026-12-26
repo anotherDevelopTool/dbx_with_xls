@@ -25,6 +25,7 @@ export interface QueryEditorSurfaceHandle {
   requestQueryEditorExecute(): boolean;
   requestQueryEditorExecuteAll(): boolean;
   captureQueryEditorExecutionSnapshot(): SqlExecutionSnapshot | undefined;
+  captureQueryEditorCurrentStatementSql?(): string | undefined;
   requestQueryEditorExecuteInNewResultTab(): boolean;
   requestQueryEditorPreviewChanges(stackSql?: string): Promise<boolean>;
   shouldBlockQueryEditorExecutionShortcut(event: KeyboardEvent): boolean;

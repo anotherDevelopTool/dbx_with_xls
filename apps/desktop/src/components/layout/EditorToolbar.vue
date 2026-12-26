@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch, watchEffect } from "vue";
 import { useI18n } from "vue-i18n";
+import TestSheetActionIcon from "@/components/icons/TestSheetActionIcon.vue";
 import {
   Play,
   FastForward,
@@ -34,7 +35,6 @@ import {
   UserRound,
   Copy,
   MessageSquareText,
-  FileSpreadsheet,
 } from "@lucide/vue";
 import { supportsInsertValueHints } from "@/lib/sql/insertValueHints";
 import { Button } from "@/components/ui/button";
@@ -132,6 +132,7 @@ const emit = defineEmits<{
   pasteSqlInCondition: [];
   multiExecute: [];
   testSheetExport: [];
+  testSheetExportCurrent: [];
   changeConnection: [connectionId: string];
   changeCatalog: [catalog: string | undefined, database: string];
   changeDatabase: [database: string];
@@ -1032,9 +1033,13 @@ defineExpose({
             <span class="font-bold" style="font-size: 9px">A</span>
             {{ explainAnalyzeTooltip }}
           </DropdownMenuCheckboxItem>
-          <DropdownMenuItem class="text-blue-600 dark:text-blue-300" :disabled="activeTab.isExecuting || activeTab.isCancelling || !hasSqlText || !activeConnection || testSheetSession?.isExporting" @select="emit('testSheetExport')">
-            <FileSpreadsheet class="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-            {{ t("testSheet.exportButton") }}
+          <DropdownMenuItem class="text-emerald-700 dark:text-emerald-300" :disabled="activeTab.isExecuting || activeTab.isCancelling || !hasSqlText || !activeConnection || testSheetSession?.isExporting" @select="emit('testSheetExportCurrent')">
+            <TestSheetActionIcon mode="single" class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" />
+            {{ t("testSheet.exportCurrentButton") }}
+          </DropdownMenuItem>
+          <DropdownMenuItem class="text-green-700 dark:text-green-300" :disabled="activeTab.isExecuting || activeTab.isCancelling || !hasSqlText || !activeConnection || testSheetSession?.isExporting" @select="emit('testSheetExport')">
+            <TestSheetActionIcon mode="all" class="h-3.5 w-3.5 text-green-600 dark:text-green-300" />
+            {{ t("testSheet.exportAllButton") }}
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -1088,23 +1093,39 @@ defineExpose({
           <TooltipContent>{{ t("toolbar.rollback") }}</TooltipContent>
         </Tooltip>
       </div>
-      <div v-if="showTestSheetButtons" class="ml-1 flex items-center border-l border-border/60 pl-1.5">
+      <div v-if="showTestSheetButtons" class="ml-1 flex items-center gap-0.5 border-l border-border/60 pl-1.5" role="group" :aria-label="t('testSheet.exportButton')">
         <Tooltip>
           <TooltipTrigger as-child>
             <Button
               variant="ghost"
-              size="sm"
-              class="h-6 shrink-0 gap-1.5 rounded-md bg-blue-500/10 px-2 text-xs font-medium text-blue-600 ring-1 ring-inset ring-blue-500/20 transition-colors hover:bg-blue-500/15 hover:text-blue-700 dark:bg-blue-400/10 dark:text-blue-300 dark:ring-blue-400/20 dark:hover:bg-blue-400/20 dark:hover:text-blue-200"
+              size="icon"
+              class="h-6 w-6 rounded-md bg-emerald-500/12 text-emerald-700 ring-1 ring-inset ring-emerald-500/25 transition-colors hover:bg-emerald-500/20 hover:text-emerald-800 dark:bg-emerald-400/15 dark:text-emerald-300 dark:ring-emerald-400/30 dark:hover:bg-emerald-400/25 dark:hover:text-emerald-200"
               :disabled="activeTab.isExecuting || activeTab.isCancelling || activeTab.isExplaining || !hasSqlText || !activeConnection || testSheetSession?.isExporting"
-              :aria-label="t('testSheet.exportButton')"
+              :aria-label="t('testSheet.exportCurrentButton')"
+              @mousedown.prevent
+              @click="emit('testSheetExportCurrent')"
+            >
+              <Loader2 v-if="testSheetSession?.isExporting" class="h-3.5 w-3.5 animate-spin" />
+              <TestSheetActionIcon v-else mode="single" class="h-4 w-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{{ t("testSheet.exportCurrentTooltip") }}</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger as-child>
+            <Button
+              variant="ghost"
+              size="icon"
+              class="h-6 w-6 rounded-md bg-green-500/12 text-green-700 ring-1 ring-inset ring-green-500/25 transition-colors hover:bg-green-500/20 hover:text-green-800 dark:bg-green-400/15 dark:text-green-300 dark:ring-green-400/30 dark:hover:bg-green-400/25 dark:hover:text-green-200"
+              :disabled="activeTab.isExecuting || activeTab.isCancelling || activeTab.isExplaining || !hasSqlText || !activeConnection || testSheetSession?.isExporting"
+              :aria-label="t('testSheet.exportAllButton')"
               @click="emit('testSheetExport')"
             >
               <Loader2 v-if="testSheetSession?.isExporting" class="h-3.5 w-3.5 animate-spin" />
-              <FileSpreadsheet v-else class="h-3.5 w-3.5" />
-              <span>{{ t("testSheet.exportButton") }}</span>
+              <TestSheetActionIcon v-else mode="all" class="h-4 w-4" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent>{{ t("testSheet.exportTooltip") }}</TooltipContent>
+          <TooltipContent>{{ t("testSheet.exportAllTooltip") }}</TooltipContent>
         </Tooltip>
       </div>
     </div>

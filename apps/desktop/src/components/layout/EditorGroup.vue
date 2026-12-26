@@ -101,6 +101,7 @@ defineExpose({
   requestQueryEditorExecute: () => activeSurfaceRef.value?.requestQueryEditorExecute() ?? false,
   requestQueryEditorExecuteAll: () => activeSurfaceRef.value?.requestQueryEditorExecuteAll() ?? false,
   captureQueryEditorExecutionSnapshot: () => activeSurfaceRef.value?.captureQueryEditorExecutionSnapshot(),
+  captureQueryEditorCurrentStatementSql: () => activeSurfaceRef.value?.captureQueryEditorCurrentStatementSql?.(),
   requestQueryEditorExecuteInNewResultTab: () => activeSurfaceRef.value?.requestQueryEditorExecuteInNewResultTab() ?? false,
   requestQueryEditorPreviewChanges: async (stackSql?: string) => (await activeSurfaceRef.value?.requestQueryEditorPreviewChanges(stackSql)) ?? false,
   shouldBlockQueryEditorExecutionShortcut: (event: KeyboardEvent) => activeSurfaceRef.value?.shouldBlockQueryEditorExecutionShortcut(event) ?? false,
@@ -134,7 +135,9 @@ const groupTabs = computed(() => {
 });
 const activeTab = computed(() => groupTabs.value.find((tab) => tab.id === props.activeTabId) ?? groupTabs.value[0] ?? null);
 const activeConnection = computed(() => (activeTab.value ? connectionStore.getConfig(activeTab.value.connectionId) : undefined));
-const showGroupToolbar = computed(() => activeTab.value?.mode === "query" && !activeTab.value.ddlViewer && !isPreviewTab(activeTab.value) && !isOracleFamilyTypeSource(effectiveDatabaseTypeForConnection(activeConnection.value), activeTab.value.objectSource?.objectType));
+const showGroupToolbar = computed(
+  () => activeTab.value?.mode === "query" && !activeTab.value.activeTestSheetSessionId && !activeTab.value.ddlViewer && !isPreviewTab(activeTab.value) && !isOracleFamilyTypeSource(effectiveDatabaseTypeForConnection(activeConnection.value), activeTab.value.objectSource?.objectType),
+);
 
 let encodingRequest = 0;
 async function changeExternalSqlEncoding(encoding: NonNullable<QueryTab["externalSqlEncoding"]>) {
@@ -266,6 +269,7 @@ const groupExecutableSqlMayContainDml = computed(() => mayContainDmlStatement(gr
         @multi-execute="toolbar.multiExecute()"
         @preview-changes="activeTab && toolbar.previewChanges(activeTab.id)"
         @test-sheet-export="activeTab && toolbar.testSheetExport(activeTab.id)"
+        @test-sheet-export-current="activeTab && toolbar.testSheetExportCurrent(activeTab.id)"
         @test-sheet-import="activeTab && toolbar.testSheetImport(activeTab.id)"
         @test-sheet-diff="activeTab && toolbar.testSheetDiff(activeTab.id)"
         @cancel="activeTab && toolbar.cancelExecution(activeTab.id)"

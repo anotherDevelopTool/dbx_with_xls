@@ -24,6 +24,7 @@ import type { TestSheetImportMode } from "@/types/testSheet";
 
 const props = defineProps<{
   tab: QueryTab;
+  sessionId?: string;
 }>();
 
 const { t } = useI18n();
@@ -41,7 +42,9 @@ const isExcelComReading = ref(false);
 const sectionsContainerRef = ref<HTMLElement | null>(null);
 let sectionsResizeObserver: ResizeObserver | null = null;
 
-const session = computed(() => testSheetStore.getSession(props.tab.testSheetSessionId));
+const effectiveSessionId = computed(() => props.sessionId ?? props.tab.activeTestSheetSessionId ?? props.tab.testSheetSessionId);
+const session = computed(() => testSheetStore.getSession(effectiveSessionId.value));
+const sourceTabSessions = computed(() => (session.value ? testSheetStore.getSessionsForSourceTab(session.value.sourceTabId) : []));
 const totalChanges = computed(() => (session.value ? sessionTotalChangeCount(session.value) : 0));
 const totalFullSyncRows = computed(() => (session.value ? sessionTotalFullSyncCount(session.value) : 0));
 const linkedRowsMap = computed(() => (session.value ? computeLinkedRowsMap(session.value, session.value.linkedAnchor) : {}));
@@ -162,7 +165,17 @@ function formatTimestamp(ms: number | undefined): string {
 
 function jumpToSourceTab() {
   if (!session.value) return;
+  queryStore.closeActiveTestSheetOverlay(session.value.sourceTabId);
   queryStore.switchTab(session.value.sourceTabId);
+}
+
+function handleCloseSession(id: string) {
+  const currentId = session.value?.id;
+  const siblings = sourceTabSessions.value.filter((s) => s.id !== id);
+  testSheetStore.closeSession(id);
+  if (id === currentId && siblings.length > 0) {
+    queryStore.activateTestSheetTab(siblings[0].id, siblings[0].sourceTabId);
+  }
 }
 
 function scrollToSection(sectionId: string) {
@@ -190,7 +203,7 @@ async function handleDiff() {
 async function handleReExport() {
   if (!session.value) return;
   try {
-    await testSheetStore.exportFromQueryTab(session.value.sourceTabId);
+    await testSheetStore.exportFromQueryTab(session.value.sourceTabId, session.value.sourceSql);
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), 5000);
   }
@@ -269,7 +282,7 @@ async function handleReadFromExcelCom() {
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 flex-col bg-slate-100/90 dark:bg-slate-950/70">
+  <div class="relative flex h-full min-h-0 flex-col bg-slate-100/90 dark:bg-slate-950/70">
     <div v-if="!session" class="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
       {{ t("testSheet.sessionExpired") }}
     </div>
@@ -291,6 +304,9 @@ async function handleReadFromExcelCom() {
               <Button variant="ghost" size="sm" class="h-6 gap-1 px-2 text-[11px]" @click="jumpToSourceTab">
                 <ArrowLeft class="h-3 w-3" />
                 {{ t("testSheet.backToSql") }}
+              </Button>
+              <Button variant="ghost" size="sm" class="h-6 w-6 p-0 text-muted-foreground hover:text-destructive" :title="t('testSheet.closeSessionTooltip')" @click="handleCloseSession(session.id)">
+                <X class="h-3.5 w-3.5" />
               </Button>
             </div>
 

@@ -50,6 +50,7 @@ export interface EditorToolbarActions {
   multiExecute(): void;
   previewChanges(tabId: string): void;
   testSheetExport(tabId: string): void;
+  testSheetExportCurrent(tabId: string): void;
   testSheetImport(tabId: string): void;
   testSheetDiff(tabId: string): void;
   changeConnection(tabId: string, connectionId: string): void;
@@ -107,6 +108,7 @@ export function createNoopEditorToolbarActions(): EditorToolbarActions {
     multiExecute: noop,
     previewChanges: noop,
     testSheetExport: noop,
+    testSheetExportCurrent: noop,
     testSheetImport: noop,
     testSheetDiff: noop,
     changeConnection: noop,
