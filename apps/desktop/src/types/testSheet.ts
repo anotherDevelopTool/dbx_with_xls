@@ -111,6 +111,10 @@ export interface TestSheetSection {
   deletedRows: number[];
   /** Pending inserted rows appended after workingRows. */
   newRows: CellValue[][];
+  /** Extra rows fetched on demand from DB for paginated child tables when linked rows are not on the current page. */
+  linkedOverlayRows?: CellValue[][];
+  linkedOverlayLoading?: boolean;
+  linkedOverlayTruncated?: boolean;
   /** Visual formatting styles for existing rows (workingRowIndex -> colIndex -> style). */
   cellStyles: Record<number, Record<number, TestSheetCellStyle>>;
   /** Visual formatting styles for inserted draft rows (newRowIndex -> colIndex -> style). */
@@ -147,10 +151,29 @@ export interface TestSheetExportProgress {
   isCancelling?: boolean;
 }
 
+export interface TestSheetVerifyQueryResult {
+  open: boolean;
+  loading: boolean;
+  error?: string;
+  columns: string[];
+  rows: CellValue[][];
+  prevRowCount?: number;
+  executionTimeMs?: number;
+  ranAt?: number;
+}
+
+export interface TestSheetLinkedAnchorState {
+  sectionId: string;
+  rowKind: "existing" | "new";
+  rowIndex: number;
+}
+
 export interface TestSheetSession {
   id: string;
   sourceTabId: string;
   sourceTitle: string;
+  /** Original SQL from the source Query Tab (used for relation inference & in-place verification). */
+  sourceSql?: string;
   connectionId: string;
   database: string;
   schema?: string;
@@ -161,8 +184,16 @@ export interface TestSheetSession {
   lastImportAt?: number;
   viewMode: TestSheetViewMode;
   pageSize?: number;
-  /** Whether cell values with comment code mappings render as "code：meaning" (default: true). */
+  /** Whether cell values with comment code mappings render as "code：meaning" (default: false). */
   showCodeCommentLabels?: boolean;
+  /** Whether temporal cells render inline relative time micro-bars and delta badges (default: false). */
+  showRelativeTimeHints?: boolean;
+  /** Active cross-table link anchor row for highlighting/filtering related rows across sections. */
+  linkedAnchor?: TestSheetLinkedAnchorState | null;
+  /** When true and `linkedAnchor` is set, non-anchor sections filter to only linked rows. */
+  linkFilterOnly?: boolean;
+  /** Live in-place verification result for re-running `sourceSql`. */
+  verifyResult?: TestSheetVerifyQueryResult;
   isExporting: boolean;
   exportCancelled?: boolean;
   exportProgress?: TestSheetExportProgress;

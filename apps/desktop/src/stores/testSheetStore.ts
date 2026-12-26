@@ -32,11 +32,14 @@ import { connectionQueryExecutionSchema, connectionUsesDatabaseObjectTreeMode, e
 import { uuid } from "@/lib/common/utils";
 import { buildDisplayedRowsForDiff, cellsEqual, computeTestSheetSectionDiff } from "@/lib/testSheet/testSheetDiff";
 import { applyDateDeltaToCell, type DateTimeDelta } from "@/lib/testSheet/testSheetDate";
-import { executeTestSheetFullSyncPlan, executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount, type TestSheetCommitExecutionOptions } from "@/lib/testSheet/testSheetImport";
+import { executeTestSheetFullSyncPlan, executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount, TEST_SHEET_BATCH_SIZE, type TestSheetCommitExecutionOptions } from "@/lib/testSheet/testSheetImport";
+import { buildCascadeClonePlan, buildLinkedOverlayQuerySql, collectPaginatedLinkedTargets, dedupeOverlayRows } from "@/lib/testSheet/testSheetRelations";
+import { getTestSheetSnapshot, saveTestSheetSnapshot } from "@/lib/testSheet/testSheetSnapshots";
+import { generateSmartFillValue, type TestSheetSmartFillMode } from "@/lib/testSheet/testSheetSmartFill";
 import { getSectionPrimaryKeyColumnIndexes, getSectionVisibleColumnIndexes, mergeTestSheetCellStyle, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle, resolveSectionVisualRow } from "@/lib/testSheet/testSheetSelection";
 import { computeDefaultHiddenColumnIndexes, deriveTestSheetStatementTitle, extractTestSheetStatements } from "@/lib/testSheet/testSheetSql";
 import type { ColumnInfo, ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
-import type { TestSheetActiveSelection, TestSheetCellStyle, TestSheetImportPlan, TestSheetSection, TestSheetSectionEditability, TestSheetSession, TestSheetViewMode, TestSheetVisualRange } from "@/types/testSheet";
+import type { TestSheetActiveSelection, TestSheetCellStyle, TestSheetDiffRow, TestSheetImportPlan, TestSheetLinkedAnchorState, TestSheetSection, TestSheetSectionEditability, TestSheetSession, TestSheetViewMode, TestSheetVisualRange } from "@/types/testSheet";
 
 function cloneRows(rows: readonly CellValue[][]): CellValue[][] {
   return rows.map((row) => [...row]);
@@ -1400,6 +1403,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       id: sessionId,
       sourceTabId: sourceTab.id,
       sourceTitle: sourceTab.title || sourceTab.database || conn.name,
+      sourceSql: sourceTab.sql,
       connectionId: sourceTab.connectionId,
       database: executionDatabase,
       schema: executionSchema,
@@ -2101,6 +2105,346 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     return result;
   }
 
+  // --- Feature 1: Cross-table row linking & filtering (with cross-page DB overlay lookup) ---
+  const LINKED_OVERLAY_LIMIT = 200;
+  const linkedLookupSeqBySession = new Map<string, number>();
+
+  function clearAllLinkedOverlays(session: TestSheetSession) {
+    for (const sec of session.sections) {
+      sec.linkedOverlayRows = undefined;
+      sec.linkedOverlayLoading = false;
+      sec.linkedOverlayTruncated = false;
+    }
+  }
+
+  async function fetchLinkedOverlaysForAnchor(sessionId: string, anchor: TestSheetLinkedAnchorState, seq: number) {
+    const session = sessions.value[sessionId];
+    if (!session) return;
+    const targets = collectPaginatedLinkedTargets(session, anchor);
+    if (targets.length === 0) return;
+
+    const connectionStore = useConnectionStore();
+    const settingsStore = useSettingsStore();
+    const conn = connectionStore.getConfig(session.connectionId);
+    const timeoutSecs = queryTimeoutSecsForConnection(conn, settingsStore.editorSettings.globalQueryTimeoutSecs);
+
+    for (const target of targets) {
+      const sec = session.sections.find((s) => s.id === target.sectionId);
+      if (!sec) continue;
+      sec.linkedOverlayLoading = true;
+    }
+
+    await Promise.all(
+      targets.map(async (target) => {
+        const sql = buildLinkedOverlayQuerySql(target, session.databaseType, LINKED_OVERLAY_LIMIT);
+        const sec = session.sections.find((s) => s.id === target.sectionId);
+        if (!sql || !sec) {
+          if (sec) sec.linkedOverlayLoading = false;
+          return;
+        }
+        try {
+          const res = await executeSingleStatement(session.connectionId, session.database, sql, target.schema ?? session.schema, session.catalog, timeoutSecs, LINKED_OVERLAY_LIMIT);
+          // Discard stale responses if the user already switched rows or cleared linking.
+          if (linkedLookupSeqBySession.get(sessionId) !== seq) return;
+          if (!res.execution_error && res.rows) {
+            const extra = dedupeOverlayRows(sec, res.columns ?? [], res.rows as CellValue[][]);
+            sec.linkedOverlayRows = extra.length > 0 ? extra : undefined;
+            sec.linkedOverlayTruncated = res.rows.length >= LINKED_OVERLAY_LIMIT;
+          }
+        } catch {
+          // Silently ignore overlay lookup failures; in-page linked rows remain shown.
+        } finally {
+          if (linkedLookupSeqBySession.get(sessionId) === seq) {
+            sec.linkedOverlayLoading = false;
+          }
+        }
+      }),
+    );
+  }
+
+  function setLinkedAnchor(sessionId: string, anchor: TestSheetLinkedAnchorState | null, options?: { preserveFilter?: boolean }) {
+    const session = sessions.value[sessionId];
+    if (!session) return;
+    const nextSeq = (linkedLookupSeqBySession.get(sessionId) ?? 0) + 1;
+    linkedLookupSeqBySession.set(sessionId, nextSeq);
+    clearAllLinkedOverlays(session);
+    session.linkedAnchor = anchor;
+    if (!anchor) {
+      session.linkFilterOnly = false;
+      return;
+    }
+    if (!options?.preserveFilter) {
+      // Automatically hide unrelated rows in other tables while keeping a one-click unhide toggle.
+      session.linkFilterOnly = true;
+    }
+    void fetchLinkedOverlaysForAnchor(sessionId, anchor, nextSeq);
+  }
+
+  function clearLinkedAnchor(sessionId: string) {
+    setLinkedAnchor(sessionId, null);
+  }
+
+  function toggleLinkFilterOnly(sessionId: string) {
+    const session = sessions.value[sessionId];
+    if (!session || !session.linkedAnchor) return;
+    session.linkFilterOnly = !session.linkFilterOnly;
+  }
+
+  // --- Feature 2: Cascade Clone ---
+  function cascadeCloneRow(sessionId: string, sectionId: string, rowKind: "existing" | "new", rowIndex: number): { clonedTables: number; clonedRows: number } {
+    const session = sessions.value[sessionId];
+    if (!session) return { clonedTables: 0, clonedRows: 0 };
+    const plan = buildCascadeClonePlan(session, { sectionId, rowKind, rowIndex });
+    if (plan.totalClonedRows === 0) return { clonedTables: 0, clonedRows: 0 };
+
+    const byId = new Map(session.sections.map((s) => [s.id, s]));
+    for (const addition of plan.additions) {
+      const sec = byId.get(addition.sectionId);
+      if (!sec) continue;
+      pushUndoSnapshot(sec);
+      for (const row of addition.rows) {
+        const newIdx = sec.newRows.length;
+        sec.newRows.push([...row]);
+        const pkSet = getSectionPrimaryKeyColumnIndexes(sec);
+        if (pkSet.size > 0) {
+          if (!sec.newRowStyles[newIdx]) sec.newRowStyles[newIdx] = {};
+          for (const pkIdx of pkSet) {
+            sec.newRowStyles[newIdx][pkIdx] = { backgroundColor: "#a7f3d0", bold: true };
+          }
+        }
+      }
+    }
+    const anchorSec = byId.get(sectionId);
+    if (anchorSec && anchorSec.newRows.length > 0) {
+      session.linkedAnchor = { sectionId, rowKind: "new", rowIndex: anchorSec.newRows.length - 1 };
+    }
+    return { clonedTables: plan.clonedTableCount, clonedRows: plan.totalClonedRows };
+  }
+
+  // --- Feature 3: Scenario Snapshots ---
+  function saveScenarioSnapshot(sessionId: string, name: string) {
+    const session = sessions.value[sessionId];
+    if (!session) return null;
+    return saveTestSheetSnapshot(session, name);
+  }
+
+  function loadScenarioSnapshot(sessionId: string, snapshotId: string): { matchedTables: number } {
+    const session = sessions.value[sessionId];
+    if (!session) return { matchedTables: 0 };
+    const snap = getTestSheetSnapshot(snapshotId);
+    if (!snap) return { matchedTables: 0 };
+
+    let matchedTables = 0;
+    for (const snapSec of snap.sections) {
+      const target = session.sections.find((s) => {
+        const sTable = (s.editability.tableMeta?.tableName ?? s.title).toLowerCase();
+        return s.title.toLowerCase() === snapSec.title.toLowerCase() || sTable === snapSec.tableName.toLowerCase();
+      });
+      if (!target) continue;
+      pushUndoSnapshot(target);
+      const colMap = target.columns.map((col) => snapSec.columns.findIndex((c) => c.toLowerCase() === col.toLowerCase()));
+      const remapRow = (row: CellValue[]): CellValue[] => colMap.map((idx) => (idx >= 0 ? (row[idx] ?? null) : null));
+      target.workingRows = snapSec.workingRows.map(remapRow);
+      target.newRows = snapSec.newRows.map(remapRow);
+      target.dirtyRows = {};
+      target.deletedRows = [];
+      target.cellStyles = {};
+      target.newRowStyles = {};
+      reapplySectionSort(target);
+      matchedTables += 1;
+    }
+    return { matchedTables };
+  }
+
+  // --- Feature 4: Bidirectional single-row Diff actions ---
+  function mapDiffRecordToSectionRow(section: TestSheetSection, record: Record<string, CellValue>): CellValue[] {
+    return section.columns.map((col) => {
+      if (Object.prototype.hasOwnProperty.call(record, col)) return record[col] ?? null;
+      const lower = col.toLowerCase();
+      const matchedKey = Object.keys(record).find((k) => k.toLowerCase() === lower);
+      return matchedKey ? (record[matchedKey] ?? null) : null;
+    });
+  }
+
+  function buildSheetRowFromDiffRow(section: TestSheetSection, rowDiff: TestSheetDiffRow): CellValue[] {
+    if (rowDiff.kind === "removed") {
+      return mapDiffRecordToSectionRow(section, rowDiff.values);
+    }
+    const mergedRecord: Record<string, CellValue> = { ...rowDiff.values };
+    for (const [colName, change] of Object.entries(rowDiff.changes)) {
+      mergedRecord[colName] = change.oldValue;
+    }
+    return mapDiffRecordToSectionRow(section, mergedRecord);
+  }
+
+  function pullDiffRowFromDb(sessionId: string, sectionId: string, rowDiff: TestSheetDiffRow): boolean {
+    const session = sessions.value[sessionId];
+    const section = session?.sections.find((s) => s.id === sectionId);
+    if (!session || !section || !section.editability.editable) return false;
+
+    pushUndoSnapshot(section);
+    const pkIndexes = [...getSectionPrimaryKeyColumnIndexes(section)];
+    const findWorkingIdxByKey = (targetRow: CellValue[]): number => {
+      if (pkIndexes.length === 0) return -1;
+      return section.workingRows.findIndex((row, rIdx) => {
+        const dirty = section.dirtyRows[rIdx];
+        return pkIndexes.every((cIdx) => {
+          const cur = dirty && Object.prototype.hasOwnProperty.call(dirty, cIdx) ? dirty[cIdx] : row[cIdx];
+          return cellsEqual(cur, targetRow[cIdx]);
+        });
+      });
+    };
+
+    if (rowDiff.kind === "added") {
+      section.workingRows.push(mapDiffRecordToSectionRow(section, rowDiff.values));
+    } else if (rowDiff.kind === "modified") {
+      const latestRow = mapDiffRecordToSectionRow(section, rowDiff.values);
+      const idx = findWorkingIdxByKey(latestRow);
+      if (idx >= 0) {
+        section.workingRows[idx] = latestRow;
+        delete section.dirtyRows[idx];
+      } else {
+        section.workingRows.push(latestRow);
+      }
+    } else if (rowDiff.kind === "removed") {
+      const sheetRow = mapDiffRecordToSectionRow(section, rowDiff.values);
+      const idx = findWorkingIdxByKey(sheetRow);
+      if (idx >= 0) {
+        section.workingRows.splice(idx, 1);
+        delete section.dirtyRows[idx];
+      }
+    } else {
+      return false;
+    }
+
+    reapplySectionSort(section);
+    void diffSession(sessionId, sectionId);
+    return true;
+  }
+
+  async function pushDiffRowToDb(sessionId: string, sectionId: string, rowDiff: TestSheetDiffRow): Promise<boolean> {
+    const session = sessions.value[sessionId];
+    const section = session?.sections.find((s) => s.id === sectionId);
+    if (!session || !section || !section.editability.editable || !section.editability.tableMeta) return false;
+    if (rowDiff.kind !== "modified" && rowDiff.kind !== "removed") return false;
+
+    const sheetRow = buildSheetRowFromDiffRow(section, rowDiff);
+    const connectionStore = useConnectionStore();
+    const conn = connectionStore.getConfig(session.connectionId);
+    const prepared = await api.prepareDataGridUpsertSteps(
+      {
+        databaseType: (conn?.db_type ?? session.databaseType) as DatabaseType | undefined,
+        serverVersion: conn?.database_info?.productVersion,
+        tableMeta: section.editability.tableMeta,
+        columns: section.columns,
+        sourceColumns: section.editability.sourceColumns,
+        rows: section.workingRows,
+        dirtyRows: [],
+        deletedRows: [],
+        newRows: [sheetRow],
+        includeDatabaseName: false,
+      },
+      conn?.driver_profile,
+      TEST_SHEET_BATCH_SIZE,
+    );
+    if (prepared.validationError) {
+      throw new Error(prepared.validationError);
+    }
+    if (prepared.steps.length === 0) return false;
+    await api.executeUpsertInTransaction(session.connectionId, session.database, prepared.steps, prepared.executionSchema ?? session.schema, session.catalog);
+    await diffSession(sessionId, sectionId);
+    return true;
+  }
+
+  // --- Feature 5: In-place Verify Source SQL ---
+  async function verifySourceSql(sessionId: string) {
+    const session = sessions.value[sessionId];
+    if (!session) return;
+    const queryStore = useQueryStore();
+    const sql = (session.sourceSql || queryStore.tabs.find((t) => t.id === session.sourceTabId)?.sql || "").trim();
+    if (!sql) return;
+
+    const prevRowCount = session.verifyResult?.rows ? session.verifyResult.rows.length : undefined;
+    session.verifyResult = {
+      open: true,
+      loading: true,
+      columns: session.verifyResult?.columns ?? [],
+      rows: session.verifyResult?.rows ?? [],
+      prevRowCount,
+      executionTimeMs: session.verifyResult?.executionTimeMs,
+      ranAt: session.verifyResult?.ranAt,
+    };
+
+    try {
+      const connectionStore = useConnectionStore();
+      const settingsStore = useSettingsStore();
+      const conn = connectionStore.getConfig(session.connectionId);
+      const timeoutSecs = queryTimeoutSecsForConnection(conn, settingsStore.editorSettings.globalQueryTimeoutSecs);
+      const maxRows = effectiveQueryResultMaxRows(settingsStore.editorSettings.queryResultMaxRowsEnabled, settingsStore.editorSettings.queryResultMaxRows);
+      const res = await executeSingleStatement(session.connectionId, session.database, sql, session.schema, session.catalog, timeoutSecs, maxRows);
+      const errorMsg = res.execution_error ? res.messages?.[0]?.message || "Query execution failed." : undefined;
+      session.verifyResult = {
+        open: true,
+        loading: false,
+        error: errorMsg,
+        columns: res.columns ?? [],
+        rows: (res.rows ?? []) as CellValue[][],
+        prevRowCount,
+        executionTimeMs: res.execution_time_ms,
+        ranAt: Date.now(),
+      };
+    } catch (err) {
+      session.verifyResult = {
+        open: true,
+        loading: false,
+        error: formatError(err),
+        columns: session.verifyResult?.columns ?? [],
+        rows: session.verifyResult?.rows ?? [],
+        prevRowCount,
+        ranAt: Date.now(),
+      };
+    }
+  }
+
+  function closeVerifyResult(sessionId: string) {
+    const session = sessions.value[sessionId];
+    if (!session?.verifyResult) return;
+    session.verifyResult.open = false;
+  }
+
+  // --- Feature 6: Smart Fill & Masking ---
+  function applySmartFillToRange(sessionId: string, sectionId: string, range: TestSheetVisualRange, visibleColIndexes: readonly number[], mode: TestSheetSmartFillMode): number {
+    const section = sessions.value[sessionId]?.sections.find((item) => item.id === sectionId);
+    if (!section || !section.editability.editable) return 0;
+    const norm = normalizeVisualRange(range);
+    const maxDataRow = Math.min(norm.maxRow, section.workingRows.length + section.newRows.length - 1);
+    if (maxDataRow < norm.minRow) return 0;
+
+    pushUndoSnapshot(section);
+    let updated = 0;
+    for (let c = norm.minCol; c <= norm.maxCol; c += 1) {
+      const colIndex = visibleColIndexes[c];
+      if (colIndex === undefined) continue;
+      const colComment = section.columnComments?.[colIndex];
+      const typeStr = `${section.columnTypes[colIndex] ?? ""} ${section.columnTypeLabels?.[colIndex] ?? ""}`;
+      const isNumericColumn = NUMERIC_PASTE_TYPE_RE.test(typeStr);
+      for (let r = norm.minRow; r <= maxDataRow; r += 1) {
+        const cur = readSectionVisualCell(section, r, colIndex);
+        const next = generateSmartFillValue({
+          mode,
+          currentValue: cur,
+          rowOffset: r - norm.minRow,
+          columnComment: colComment,
+          isNumericColumn,
+        });
+        if (next !== undefined && setVisualCellValue(section, r, colIndex, next)) {
+          updated += 1;
+        }
+      }
+    }
+    return updated;
+  }
+
   return {
     sessions,
     sourceTabToSessionId,
@@ -2143,6 +2487,17 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     clearFormattingInRange,
     exportFromQueryTab,
     cancelExport,
+    setLinkedAnchor,
+    clearLinkedAnchor,
+    toggleLinkFilterOnly,
+    cascadeCloneRow,
+    saveScenarioSnapshot,
+    loadScenarioSnapshot,
+    pullDiffRowFromDb,
+    pushDiffRowToDb,
+    verifySourceSql,
+    closeVerifyResult,
+    applySmartFillToRange,
     rebalanceSectionHeights,
     loadSectionPage,
     setSessionPageSize,

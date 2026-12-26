@@ -1,18 +1,23 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowLeft, ChevronsDownUp, ChevronsUpDown, Clock, DatabaseZap, FileSpreadsheet, GitCompareArrows, Loader2, Palette, RotateCw, Tag, Upload } from "@lucide/vue";
+import { ArrowLeft, Bookmark, ChevronsDownUp, ChevronsUpDown, Clock, DatabaseZap, FileCode2, FileSpreadsheet, FileText, GitCompareArrows, Link2, Loader2, Palette, PlayCircle, RotateCw, Tag, Unlink, Upload, X } from "@lucide/vue";
 import ExcelActionIcon from "@/components/icons/ExcelActionIcon.vue";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useQueryStore } from "@/stores/queryStore";
 import { useTestSheetStore } from "@/stores/testSheetStore";
 import { useToast } from "@/composables/useToast";
+import { copyToClipboard } from "@/lib/common/clipboard";
+import { displayCellValue } from "@/lib/dataGrid/cellValue";
 import { sectionChangeCounts, sessionTotalChangeCount, sessionTotalFullSyncCount } from "@/lib/testSheet/testSheetImport";
+import { computeLinkedRowsMap } from "@/lib/testSheet/testSheetRelations";
+import { buildDiffEvidenceHtml, buildDiffEvidenceMarkdown } from "@/lib/testSheet/testSheetDiffExport";
 import TestSheetTableSection from "./TestSheetTableSection.vue";
 import TestSheetDiffSection from "./TestSheetDiffSection.vue";
 import TestSheetChartView from "./TestSheetChartView.vue";
 import TestSheetImportPreviewDialog from "./TestSheetImportPreviewDialog.vue";
+import TestSheetSnapshotDialog from "./TestSheetSnapshotDialog.vue";
 import TestSheetFormatRibbon from "./TestSheetFormatRibbon.vue";
 import type { QueryTab } from "@/types/database";
 import type { TestSheetImportMode } from "@/types/testSheet";
@@ -28,6 +33,7 @@ const testSheetStore = useTestSheetStore();
 
 const importDialogOpen = ref(false);
 const importDialogMode = ref<TestSheetImportMode>("changes");
+const snapshotDialogOpen = ref(false);
 const onlyChangedDiff = ref(true);
 const showFormatRibbon = ref(false);
 const isExcelComExporting = ref(false);
@@ -38,6 +44,27 @@ let sectionsResizeObserver: ResizeObserver | null = null;
 const session = computed(() => testSheetStore.getSession(props.tab.testSheetSessionId));
 const totalChanges = computed(() => (session.value ? sessionTotalChangeCount(session.value) : 0));
 const totalFullSyncRows = computed(() => (session.value ? sessionTotalFullSyncCount(session.value) : 0));
+const linkedRowsMap = computed(() => (session.value ? computeLinkedRowsMap(session.value, session.value.linkedAnchor) : {}));
+
+async function handleCopyDiffMarkdown() {
+  if (!session.value) return;
+  const md = buildDiffEvidenceMarkdown(session.value, { showCodeCommentLabels: session.value.showCodeCommentLabels === true });
+  await copyToClipboard(md);
+  toast(t("testSheet.diffEvidenceCopiedToast"), 2500);
+}
+
+function handleDownloadDiffHtml() {
+  if (!session.value) return;
+  const html = buildDiffEvidenceHtml(session.value, { showCodeCommentLabels: session.value.showCodeCommentLabels === true });
+  const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `db-diff-evidence-${Date.now()}.html`;
+  a.click();
+  URL.revokeObjectURL(url);
+  toast(t("testSheet.diffEvidenceExportedToast"), 2500);
+}
 
 function applyProportionalHeights() {
   const s = session.value;
@@ -111,10 +138,19 @@ const visibleDiffSections = computed(() => {
 });
 
 const showCodeCommentLabels = computed({
-  get: () => session.value?.showCodeCommentLabels !== false,
+  get: () => session.value?.showCodeCommentLabels === true,
   set: (value: boolean) => {
     if (session.value) {
       session.value.showCodeCommentLabels = value;
+    }
+  },
+});
+
+const showRelativeTimeHints = computed({
+  get: () => session.value?.showRelativeTimeHints === true,
+  set: (value: boolean) => {
+    if (session.value) {
+      session.value.showRelativeTimeHints = value;
     }
   },
 });
@@ -366,6 +402,27 @@ async function handleReadFromExcelCom() {
                   <RotateCw v-else class="h-4 w-4" />
                   <span class="leading-none">{{ t("testSheet.ribbonReExport") }}</span>
                 </button>
+                <button
+                  type="button"
+                  class="flex h-12 min-w-[52px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-violet-700 hover:bg-violet-50 disabled:opacity-40 dark:text-violet-300 dark:hover:bg-violet-950/40 transition-colors"
+                  :title="t('testSheet.snapshotDialogTitle')"
+                  :disabled="session.isExporting"
+                  @click="snapshotDialogOpen = true"
+                >
+                  <Bookmark class="h-4 w-4" />
+                  <span class="leading-none">{{ t("testSheet.ribbonSnapshots") }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex h-12 min-w-[52px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-40 dark:text-indigo-300 dark:hover:bg-indigo-950/40 transition-colors"
+                  :title="t('testSheet.verifySourceSqlTooltip')"
+                  :disabled="session.verifyResult?.loading || session.isExporting"
+                  @click="testSheetStore.verifySourceSql(session.id)"
+                >
+                  <Loader2 v-if="session.verifyResult?.loading" class="h-4 w-4 animate-spin" />
+                  <PlayCircle v-else class="h-4 w-4" />
+                  <span class="leading-none">{{ t("testSheet.ribbonVerifySql") }}</span>
+                </button>
               </div>
               <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
                 {{ t("testSheet.ribbonGroupCompareRefresh") }}
@@ -405,6 +462,18 @@ async function handleReadFromExcelCom() {
                   <button
                     type="button"
                     class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors"
+                    :class="showRelativeTimeHints ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
+                    :title="t('testSheet.showRelativeTimeHintsTooltip')"
+                    :aria-label="t('testSheet.showRelativeTimeHints')"
+                    :aria-pressed="showRelativeTimeHints"
+                    @click="showRelativeTimeHints = !showRelativeTimeHints"
+                  >
+                    <Clock class="h-3.5 w-3.5" />
+                    <span>{{ t("testSheet.showRelativeTimeHints") }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors"
                     :class="session.viewMode === 'chart' ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
                     :title="t('testSheet.chartTimelineTitle')"
                     :aria-label="t('testSheet.chartView')"
@@ -414,16 +483,16 @@ async function handleReadFromExcelCom() {
                     <Clock class="h-3.5 w-3.5" />
                     <span>{{ t("testSheet.chartView") }}</span>
                   </button>
-                  <div class="flex items-center gap-0.5">
-                    <button type="button" class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted transition-colors" :title="t('testSheet.expandAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, false)">
-                      <ChevronsUpDown class="h-3.5 w-3.5" />
-                      <span>{{ t("testSheet.ribbonExpandAll") }}</span>
-                    </button>
-                    <button type="button" class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted transition-colors" :title="t('testSheet.collapseAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, true)">
-                      <ChevronsDownUp class="h-3.5 w-3.5" />
-                      <span>{{ t("testSheet.ribbonCollapseAll") }}</span>
-                    </button>
-                  </div>
+                </div>
+                <div class="flex flex-col gap-0.5">
+                  <button type="button" class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted transition-colors" :title="t('testSheet.expandAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, false)">
+                    <ChevronsUpDown class="h-3.5 w-3.5" />
+                    <span>{{ t("testSheet.ribbonExpandAll") }}</span>
+                  </button>
+                  <button type="button" class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted transition-colors" :title="t('testSheet.collapseAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, true)">
+                    <ChevronsDownUp class="h-3.5 w-3.5" />
+                    <span>{{ t("testSheet.ribbonCollapseAll") }}</span>
+                  </button>
                 </div>
               </div>
               <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
@@ -466,17 +535,46 @@ async function handleReadFromExcelCom() {
           </div>
         </div>
 
-        <div v-if="session.viewMode === 'diff'" class="flex items-center justify-end gap-3 border-t border-slate-200/80 pt-1.5 text-[11px] dark:border-slate-800">
-          <div v-if="session.lastDiffAt" class="flex items-center gap-1.5">
-            <span class="text-muted-foreground">{{ t("testSheet.diffSummaryTables", { count: diffSummary.changedTables }) }}</span>
-            <span v-if="diffSummary.added > 0" class="font-semibold text-emerald-600">+{{ diffSummary.added }}</span>
-            <span v-if="diffSummary.modified > 0" class="font-semibold text-amber-600">~{{ diffSummary.modified }}</span>
-            <span v-if="diffSummary.removed > 0" class="font-semibold text-red-600">-{{ diffSummary.removed }}</span>
+        <div v-if="session.viewMode === 'sheet' && session.linkedAnchor" class="flex items-center justify-between gap-2 border-t border-sky-200/80 bg-sky-50/70 px-2.5 py-1 text-[11px] text-sky-800 dark:border-sky-800/50 dark:bg-sky-950/35 dark:text-sky-200">
+          <span class="flex items-center gap-1.5 font-medium">
+            <Link2 class="h-3.5 w-3.5" />
+            {{ t("testSheet.linkedBannerActive") }}
+          </span>
+          <div class="flex items-center gap-1.5">
+            <Button size="sm" :variant="session.linkFilterOnly ? 'default' : 'outline'" class="h-6 gap-1 px-2 text-[11px]" @click="testSheetStore.toggleLinkFilterOnly(session.id)">
+              <Link2 class="h-3 w-3" />
+              {{ session.linkFilterOnly ? t("testSheet.linkFilterShowingOnly") : t("testSheet.linkFilterShowOnlyBtn") }}
+            </Button>
+            <Button size="sm" variant="ghost" class="h-6 gap-1 px-2 text-[11px]" @click="testSheetStore.clearLinkedAnchor(session.id)">
+              <Unlink class="h-3 w-3" />
+              {{ t("testSheet.linkClearBtn") }}
+            </Button>
           </div>
-          <label class="flex items-center gap-1.5 cursor-pointer select-none">
-            <Switch v-model="onlyChangedDiff" />
-            <span>{{ t("testSheet.onlyChanges") }}</span>
-          </label>
+        </div>
+
+        <div v-if="session.viewMode === 'diff'" class="flex items-center justify-between gap-3 border-t border-slate-200/80 pt-1.5 text-[11px] dark:border-slate-800">
+          <div class="flex items-center gap-1.5">
+            <Button size="sm" variant="outline" class="h-6 gap-1 px-2 text-[11px]" :disabled="!session.lastDiffAt" @click="handleCopyDiffMarkdown">
+              <FileText class="h-3 w-3" />
+              {{ t("testSheet.copyDiffMarkdown") }}
+            </Button>
+            <Button size="sm" variant="outline" class="h-6 gap-1 px-2 text-[11px]" :disabled="!session.lastDiffAt" @click="handleDownloadDiffHtml">
+              <FileCode2 class="h-3 w-3" />
+              {{ t("testSheet.exportDiffHtml") }}
+            </Button>
+          </div>
+          <div class="flex items-center gap-3">
+            <div v-if="session.lastDiffAt" class="flex items-center gap-1.5">
+              <span class="text-muted-foreground">{{ t("testSheet.diffSummaryTables", { count: diffSummary.changedTables }) }}</span>
+              <span v-if="diffSummary.added > 0" class="font-semibold text-emerald-600">+{{ diffSummary.added }}</span>
+              <span v-if="diffSummary.modified > 0" class="font-semibold text-amber-600">~{{ diffSummary.modified }}</span>
+              <span v-if="diffSummary.removed > 0" class="font-semibold text-red-600">-{{ diffSummary.removed }}</span>
+            </div>
+            <label class="flex items-center gap-1.5 cursor-pointer select-none">
+              <Switch v-model="onlyChangedDiff" />
+              <span>{{ t("testSheet.onlyChanges") }}</span>
+            </label>
+          </div>
         </div>
         <div v-if="session.isExporting && session.exportProgress" class="space-y-1 rounded border border-blue-200/80 bg-blue-50/60 px-2.5 py-1.5 text-[11px] dark:border-blue-800/50 dark:bg-blue-950/30">
           <div class="flex items-center justify-between gap-2">
@@ -521,7 +619,15 @@ async function handleReadFromExcelCom() {
               {{ t("testSheet.reExport") }}
             </Button>
           </div>
-          <TestSheetTableSection v-for="sec in session.sections" :key="sec.id" :session-id="session.id" :section="sec" />
+          <TestSheetTableSection
+            v-for="sec in session.sections"
+            :key="sec.id"
+            :session-id="session.id"
+            :section="sec"
+            :linked-rows="linkedRowsMap[sec.id]"
+            :link-filter-only="Boolean(session.linkFilterOnly && session.linkedAnchor)"
+            :is-link-anchor-section="session.linkedAnchor?.sectionId === sec.id"
+          />
         </template>
 
         <template v-else-if="session.viewMode === 'chart'">
@@ -533,7 +639,63 @@ async function handleReadFromExcelCom() {
         </template>
       </div>
 
+      <!-- In-place Verify Source SQL Bottom Drawer -->
+      <div v-if="session.verifyResult?.open" class="shrink-0 border-t-2 border-indigo-400/50 bg-card shadow-lg">
+        <div class="flex items-center justify-between gap-2 border-b bg-indigo-50/60 px-3 py-1.5 text-xs dark:bg-indigo-950/30">
+          <div class="flex items-center gap-2 font-medium text-indigo-800 dark:text-indigo-200">
+            <PlayCircle class="h-3.5 w-3.5" />
+            <span>{{ t("testSheet.verifyDrawerTitle") }}</span>
+            <span v-if="!session.verifyResult.loading && !session.verifyResult.error" class="font-mono text-[11px] text-muted-foreground tabular-nums">
+              {{ t("testSheet.verifyRowCount", { count: session.verifyResult.rows.length }) }}
+              <template v-if="session.verifyResult.prevRowCount !== undefined"> ({{ session.verifyResult.prevRowCount }} → {{ session.verifyResult.rows.length }}) </template>
+              <template v-if="session.verifyResult.executionTimeMs !== undefined"> · {{ session.verifyResult.executionTimeMs }}ms </template>
+            </span>
+          </div>
+          <div class="flex items-center gap-1">
+            <Button size="sm" variant="ghost" class="h-6 gap-1 px-2 text-[11px]" :disabled="session.verifyResult.loading" @click="testSheetStore.verifySourceSql(session.id)">
+              <Loader2 v-if="session.verifyResult.loading" class="h-3 w-3 animate-spin" />
+              <RotateCw v-else class="h-3 w-3" />
+              {{ t("testSheet.verifyRerunBtn") }}
+            </Button>
+            <Button size="icon" variant="ghost" class="h-6 w-6" @click="testSheetStore.closeVerifyResult(session.id)">
+              <X class="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+        <div class="max-h-56 overflow-auto">
+          <div v-if="session.verifyResult.loading" class="flex items-center gap-2 p-3 text-xs text-muted-foreground">
+            <Loader2 class="h-3.5 w-3.5 animate-spin" />
+            {{ t("common.loading") }}
+          </div>
+          <div v-else-if="session.verifyResult.error" class="p-3 text-xs text-red-600 dark:text-red-400">
+            {{ session.verifyResult.error }}
+          </div>
+          <div v-else-if="session.verifyResult.rows.length === 0" class="p-3 text-xs text-muted-foreground">
+            {{ t("testSheet.verifyEmptyResult") }}
+          </div>
+          <table v-else class="w-max min-w-full border-collapse text-xs">
+            <thead class="sticky top-0 bg-muted/95">
+              <tr>
+                <th class="border-r border-b px-2 py-1 text-center font-mono text-[10px] text-muted-foreground">#</th>
+                <th v-for="col in session.verifyResult.columns" :key="col" class="border-r border-b px-2.5 py-1 text-left font-medium whitespace-nowrap">
+                  {{ col }}
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, rIdx) in session.verifyResult.rows" :key="rIdx" class="border-b hover:bg-muted/20">
+                <td class="border-r px-2 py-1 text-center font-mono text-[10px] text-muted-foreground">{{ rIdx + 1 }}</td>
+                <td v-for="(val, cIdx) in row" :key="cIdx" class="max-w-[280px] truncate border-r px-2.5 py-1 font-mono text-[11px]">
+                  {{ val === null || val === undefined ? "NULL" : displayCellValue(val) }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       <TestSheetImportPreviewDialog v-model:open="importDialogOpen" :session="session" :mode="importDialogMode" />
+      <TestSheetSnapshotDialog v-model:open="snapshotDialogOpen" :session="session" />
     </template>
   </div>
 </template>

@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { ChevronDown, ChevronRight, KeyRound, RefreshCw } from "@lucide/vue";
+import { ArrowLeftToLine, ArrowRightToLine, ChevronDown, ChevronRight, KeyRound, Loader2, RefreshCw } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useTestSheetStore } from "@/stores/testSheetStore";
+import { useToast } from "@/composables/useToast";
 import { displayCellValue, type CellValue } from "@/lib/dataGrid/cellValue";
-import type { TestSheetSection } from "@/types/testSheet";
+import type { TestSheetDiffRow, TestSheetSection } from "@/types/testSheet";
 
 const props = defineProps<{
   sessionId: string;
@@ -15,7 +16,31 @@ const props = defineProps<{
 }>();
 
 const { t } = useI18n();
+const { toast } = useToast();
 const testSheetStore = useTestSheetStore();
+const pushingRowKey = ref<string | null>(null);
+
+async function handlePullFromDb(row: TestSheetDiffRow) {
+  const ok = testSheetStore.pullDiffRowFromDb(props.sessionId, props.section.id, row);
+  if (ok) {
+    toast(t("testSheet.diffPulledRowToast"), 2200);
+  }
+}
+
+async function handlePushToDb(row: TestSheetDiffRow) {
+  if (pushingRowKey.value) return;
+  pushingRowKey.value = `${row.kind}:${row.keyLabel}`;
+  try {
+    const ok = await testSheetStore.pushDiffRowToDb(props.sessionId, props.section.id, row);
+    if (ok) {
+      toast(t("testSheet.diffPushedRowToast"), 2500);
+    }
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), 4000);
+  } finally {
+    pushingRowKey.value = null;
+  }
+}
 
 const diff = computed(() => props.section.diff);
 
@@ -170,7 +195,25 @@ function startResizeHeight(startEvent: PointerEvent) {
                     'text-muted-foreground': row.kind === 'unchanged',
                   }"
                 >
-                  {{ row.kind === "added" ? "+" : row.kind === "removed" ? "-" : row.kind === "modified" ? "~" : "=" }}
+                  <div class="flex items-center justify-center gap-1">
+                    <span>{{ row.kind === "added" ? "+" : row.kind === "removed" ? "-" : row.kind === "modified" ? "~" : "=" }}</span>
+                    <template v-if="section.editability.editable && row.kind !== 'unchanged'">
+                      <button type="button" class="rounded p-0.5 text-muted-foreground hover:bg-background/80 hover:text-sky-600" :title="t('testSheet.diffPullRowTooltip')" @click="handlePullFromDb(row)">
+                        <ArrowLeftToLine class="h-3 w-3" />
+                      </button>
+                      <button
+                        v-if="row.kind === 'modified' || row.kind === 'removed'"
+                        type="button"
+                        class="rounded p-0.5 text-muted-foreground hover:bg-background/80 hover:text-emerald-600 disabled:opacity-40"
+                        :disabled="pushingRowKey !== null"
+                        :title="t('testSheet.diffPushRowTooltip')"
+                        @click="handlePushToDb(row)"
+                      >
+                        <Loader2 v-if="pushingRowKey === `${row.kind}:${row.keyLabel}`" class="h-3 w-3 animate-spin" />
+                        <ArrowRightToLine v-else class="h-3 w-3" />
+                      </button>
+                    </template>
+                  </div>
                 </td>
                 <td v-for="col in diff.latestColumns" :key="col" class="max-w-[340px] border-r px-2.5 py-1 font-mono text-[12px] align-top" :class="row.changes[col] ? 'bg-amber-500/15 dark:bg-amber-500/20' : ''">
                   <div v-if="row.changes[col]" class="flex flex-col gap-0.5 leading-tight">

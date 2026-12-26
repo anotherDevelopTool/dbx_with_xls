@@ -1,7 +1,56 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronLeft, ChevronRight, Code2, Columns2, Columns3, Eraser, KeyRound, Loader2, Lock, Plus, RotateCcw, Search, Trash2, Undo2 } from "@lucide/vue";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowDownToLine,
+  ArrowUp,
+  ArrowUpDown,
+  Bold,
+  CalendarClock,
+  CalendarMinus,
+  CalendarPlus,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  CircleDot,
+  Clock,
+  Code2,
+  Columns2,
+  Columns3,
+  Copy,
+  CopyPlus,
+  Eraser,
+  Eye,
+  EyeOff,
+  Highlighter,
+  KeyRound,
+  Link2,
+  ListOrdered,
+  Loader2,
+  Lock,
+  Mail,
+  MapPin,
+  Phone,
+  PlayCircle,
+  Plus,
+  RemoveFormatting,
+  RotateCcw,
+  Search,
+  Shield,
+  Shuffle,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  Undo2,
+  User,
+  UserPlus,
+  X,
+  XCircle,
+} from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -19,9 +68,13 @@ import { createDataGridSortMenuItems, dataGridColumnIsSorted, dataGridSelectedSo
 import { reserveDataGridHeaderLine } from "@/lib/dataGrid/dataGridHeaderLayout";
 import type { DataGridSortDirection } from "@/lib/dataGrid/dataGridSort";
 import { formatCurrentLocalDateTime, isDateLikeColumnType, parseDateTimeString, type DateTimeDelta } from "@/lib/testSheet/testSheetDate";
+import { classifyTimelineColumnRole, formatDurationCompact, formatElapsedDhms, parseTimelineTimestamp, type TestSheetTimelineColumnRole } from "@/lib/testSheet/testSheetChart";
 import { formatCodeCellDisplay, parseCodeCommentMap } from "@/lib/testSheet/testSheetCodeComment";
+import { isStatusLikeColumn, resolveStatusIconMeta, type TestSheetStatusIconKind } from "@/lib/testSheet/testSheetStatusIcon";
 import { resolveSectionColumnsMetadata } from "@/lib/testSheet/testSheetHeader";
 import { sectionChangeCounts } from "@/lib/testSheet/testSheetImport";
+import type { SectionLinkedRows } from "@/lib/testSheet/testSheetRelations";
+import type { TestSheetSmartFillMode } from "@/lib/testSheet/testSheetSmartFill";
 import {
   expandMatrixForRange,
   extractVisualRangeMatrix,
@@ -42,7 +95,40 @@ import type { TestSheetSection, TestSheetVisualRange } from "@/types/testSheet";
 const props = defineProps<{
   sessionId: string;
   section: TestSheetSection;
+  linkedRows?: SectionLinkedRows;
+  linkFilterOnly?: boolean;
+  isLinkAnchorSection?: boolean;
 }>();
+
+function isExistingRowLinked(rowIndex: number): boolean {
+  return Boolean(props.linkedRows?.existing.has(rowIndex));
+}
+
+function isNewRowLinked(newIdx: number): boolean {
+  return Boolean(props.linkedRows?.newRows.has(newIdx));
+}
+
+function shouldShowExistingRow(rowIndex: number): boolean {
+  if (!props.linkFilterOnly || props.isLinkAnchorSection) return true;
+  return isExistingRowLinked(rowIndex);
+}
+
+function shouldShowNewRow(newIdx: number): boolean {
+  if (!props.linkFilterOnly || props.isLinkAnchorSection) return true;
+  return isNewRowLinked(newIdx);
+}
+
+const hiddenByLinkCount = computed(() => {
+  if (!props.linkFilterOnly || props.isLinkAnchorSection) return 0;
+  let hidden = 0;
+  for (let i = 0; i < props.section.workingRows.length; i += 1) {
+    if (!isExistingRowLinked(i)) hidden += 1;
+  }
+  for (let i = 0; i < props.section.newRows.length; i += 1) {
+    if (!isNewRowLinked(i)) hidden += 1;
+  }
+  return hidden;
+});
 
 const { t } = useI18n();
 const { toast } = useToast();
@@ -229,7 +315,69 @@ const filteredSelectableColumns = computed(() => {
   return selectableColumns.value.filter((col) => col.name.toLowerCase().includes(q) || col.type.toLowerCase().includes(q) || (col.comment?.toLowerCase().includes(q) ?? false));
 });
 
-const visibleColumns = computed(() => selectableColumns.value.filter((col) => col.isVisible));
+const visibleColumns = computed(() => {
+  const base = selectableColumns.value.filter((col) => col.isVisible);
+  const stats = sectionTimeStats.value;
+  if (!stats || stats.temporalColSet.size <= 1) return base;
+
+  const temporalSlots: number[] = [];
+  const temporalCols: typeof base = [];
+  for (let i = 0; i < base.length; i += 1) {
+    if (stats.temporalColSet.has(base[i]!.index)) {
+      temporalSlots.push(i);
+      temporalCols.push(base[i]!);
+    }
+  }
+  if (temporalCols.length <= 1) return base;
+
+  const allRows: CellValue[][] = [];
+  for (let r = 0; r < props.section.workingRows.length; r += 1) {
+    const dirty = props.section.dirtyRows[r];
+    if (dirty) {
+      const merged = [...(props.section.workingRows[r] ?? [])];
+      for (const [ck, v] of Object.entries(dirty)) merged[Number(ck)] = v;
+      allRows.push(merged);
+    } else {
+      allRows.push(props.section.workingRows[r] ?? []);
+    }
+  }
+  for (const nr of props.section.newRows) allRows.push(nr);
+  for (const ov of props.section.linkedOverlayRows ?? []) allRows.push(ov);
+
+  const roleRank = (colIndex: number): number => {
+    const role = stats.roleByCol.get(colIndex) ?? "other";
+    if (role === "create") return 0;
+    if (role === "other") return 1;
+    return 2;
+  };
+
+  const compareTemporalCols = (a: number, b: number): number => {
+    // 1. Order strictly from row 1 onward: use the first row where the two columns differ
+    //    so row 1 lays out chronologically from smallest to largest left-to-right.
+    for (const row of allRows) {
+      const tsA = parseTimelineTimestamp(row[a] ?? null);
+      const tsB = parseTimelineTimestamp(row[b] ?? null);
+      if (tsA === null && tsB === null) continue;
+      if (tsA !== null && tsB !== null) {
+        if (tsA !== tsB) return tsA - tsB;
+        continue;
+      }
+      return tsA !== null ? -1 : 1;
+    }
+
+    // 2. Semantic role then original column order when all rows are equal or null.
+    const rDiff = roleRank(a) - roleRank(b);
+    if (rDiff !== 0) return rDiff;
+    return a - b;
+  };
+
+  // Group all temporal columns side-by-side starting at the first temporal column position.
+  const sortedTemporalCols = [...temporalCols].sort((a, b) => compareTemporalCols(a.index, b.index));
+  const temporalIndexSet = new Set(temporalCols.map((c) => c.index));
+  const nonTemporalCols = base.filter((col) => !temporalIndexSet.has(col.index));
+  const insertAt = Math.min(temporalSlots[0]!, nonTemporalCols.length);
+  return [...nonTemporalCols.slice(0, insertAt), ...sortedTemporalCols, ...nonTemporalCols.slice(insertAt)];
+});
 const columnCodeMaps = computed(() => {
   const map = new Map<number, Map<string, string>>();
   for (const meta of resolvedColumnMeta.value) {
@@ -390,8 +538,213 @@ function getCellInlineCss(visRow: number, colIndex: number) {
   return css;
 }
 
+const showRelativeTimeHints = computed(() => session.value?.showRelativeTimeHints === true);
+
+interface SectionTimeStats {
+  temporalColSet: Set<number>;
+  roleByCol: Map<number, TestSheetTimelineColumnRole>;
+  anchorColIndex: number | null;
+  minTs: number;
+  maxTs: number;
+  spanMs: number;
+}
+
+const sectionTimeStats = computed<SectionTimeStats | null>(() => {
+  if (!showRelativeTimeHints.value) return null;
+  const cols = props.section.columns;
+  const temporalColSet = new Set<number>();
+  const roleByCol = new Map<number, TestSheetTimelineColumnRole>();
+
+  for (let c = 0; c < cols.length; c += 1) {
+    const colName = cols[c] ?? "";
+    const isTemporal = isDateLikeColumnType(props.section.columnTypes?.[c], props.section.columnTypeLabels?.[c]) || /(?:^|_)(?:time|date|at|timestamp)$/i.test(colName);
+    if (!isTemporal) continue;
+    temporalColSet.add(c);
+    roleByCol.set(c, classifyTimelineColumnRole(colName));
+  }
+  if (temporalColSet.size === 0) return null;
+
+  let minTs = Number.POSITIVE_INFINITY;
+  let maxTs = Number.NEGATIVE_INFINITY;
+  const scanRow = (row: CellValue[] | undefined) => {
+    if (!row) return;
+    for (const c of temporalColSet) {
+      const ts = parseTimelineTimestamp(row[c] ?? null);
+      if (ts === null) continue;
+      if (ts < minTs) minTs = ts;
+      if (ts > maxTs) maxTs = ts;
+    }
+  };
+
+  for (let r = 0; r < props.section.workingRows.length; r += 1) {
+    const dirty = props.section.dirtyRows[r];
+    if (dirty) {
+      const merged = [...(props.section.workingRows[r] ?? [])];
+      for (const [ck, v] of Object.entries(dirty)) merged[Number(ck)] = v;
+      scanRow(merged);
+    } else {
+      scanRow(props.section.workingRows[r]);
+    }
+  }
+  for (const nr of props.section.newRows) scanRow(nr);
+  for (const ov of props.section.linkedOverlayRows ?? []) scanRow(ov);
+
+  if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) return null;
+
+  let anchorColIndex: number | null = null;
+  for (const c of temporalColSet) {
+    const lower = (cols[c] ?? "").toLowerCase();
+    if (lower.includes("created") || lower.includes("create_time")) {
+      anchorColIndex = c;
+      break;
+    }
+  }
+  if (anchorColIndex === null) {
+    for (const c of temporalColSet) {
+      if (roleByCol.get(c) === "create") {
+        anchorColIndex = c;
+        break;
+      }
+    }
+  }
+  if (anchorColIndex === null) {
+    anchorColIndex = [...temporalColSet][0] ?? null;
+  }
+
+  return {
+    temporalColSet,
+    roleByCol,
+    anchorColIndex,
+    minTs,
+    maxTs,
+    spanMs: Math.max(0, maxTs - minTs),
+  };
+});
+
+interface CellTimeVisual {
+  ratioPercent: number;
+  barColorClass: string;
+  deltaText: string;
+  deltaClass: string;
+  tooltip: string;
+  /** Elapsed-time progress bar rendered behind the cell text (tiered: min=green, hr=blue, day=amber). */
+  elapsedFillPercent: number;
+  elapsedFillClass: string;
+  elapsedEdgeClass: string;
+  elapsedIsNegative: boolean;
+}
+
+function getRowBaselineTimestamp(stats: SectionTimeStats, readCell: (c: number) => CellValue): number | null {
+  if (stats.anchorColIndex !== null) {
+    const anchorTs = parseTimelineTimestamp(readCell(stats.anchorColIndex));
+    if (anchorTs !== null) return anchorTs;
+  }
+  let earliest: number | null = null;
+  for (const c of stats.temporalColSet) {
+    const ts = parseTimelineTimestamp(readCell(c));
+    if (ts !== null && (earliest === null || ts < earliest)) earliest = ts;
+  }
+  return earliest;
+}
+
+function buildCellTimeVisual(colIndex: number, value: CellValue, readRowCell: (c: number) => CellValue): CellTimeVisual | null {
+  const stats = sectionTimeStats.value;
+  if (!stats || !stats.temporalColSet.has(colIndex)) return null;
+  const ts = parseTimelineTimestamp(value);
+  if (ts === null) return null;
+
+  const ratioPercent = stats.spanMs > 0 ? Math.max(0, Math.min(100, ((ts - stats.minTs) / stats.spanMs) * 100)) : 50;
+  const role = stats.roleByCol.get(colIndex) ?? "other";
+  const barColorClass = role === "create" ? "bg-emerald-500 dark:bg-emerald-400" : role === "update" ? "bg-sky-500 dark:bg-sky-400" : "bg-violet-500 dark:bg-violet-400";
+
+  const baseTs = getRowBaselineTimestamp(stats, readRowCell);
+  let deltaText = "";
+  let deltaClass = "";
+  let tooltip = "";
+  let elapsedFillPercent = 0;
+  let elapsedFillClass = "";
+  let elapsedEdgeClass = "";
+  let elapsedIsNegative = false;
+  if (baseTs !== null) {
+    const diffMs = ts - baseTs;
+    if (diffMs === 0) {
+      deltaText = colIndex === stats.anchorColIndex ? t("testSheet.relativeTimeBase") : "±0";
+      deltaClass = "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300";
+      tooltip = t("testSheet.relativeTimeBaseTooltip");
+    } else {
+      const absMs = Math.abs(diffMs);
+      const mins = absMs / 60_000;
+      const hours = absMs / 3_600_000;
+      const days = absMs / 86_400_000;
+      elapsedIsNegative = diffMs < 0;
+
+      // 3-tier progress mapping so minutes, hours, and days are all visually distinct at a glance:
+      // < 1h -> 8%–33% (emerald), 1h–24h -> 34%–66% (sky), >= 1d -> 67%–100% (amber).
+      if (hours < 1) {
+        elapsedFillPercent = Math.round(8 + (Math.min(mins, 60) / 60) * 25);
+        elapsedFillClass = elapsedIsNegative ? "bg-fuchsia-500/18 dark:bg-fuchsia-400/24" : "bg-emerald-500/18 dark:bg-emerald-400/24";
+        elapsedEdgeClass = elapsedIsNegative ? "bg-fuchsia-500/70" : "bg-emerald-500/70";
+      } else if (days < 1) {
+        elapsedFillPercent = Math.round(34 + ((Math.min(hours, 24) - 1) / 23) * 32);
+        elapsedFillClass = elapsedIsNegative ? "bg-purple-500/20 dark:bg-purple-400/26" : "bg-sky-500/20 dark:bg-sky-400/26";
+        elapsedEdgeClass = elapsedIsNegative ? "bg-purple-500/75" : "bg-sky-500/75";
+      } else {
+        const dayRatio = Math.min(1, Math.log10(Math.max(1, days)) / Math.log10(30));
+        elapsedFillPercent = Math.round(67 + dayRatio * 33);
+        elapsedFillClass = elapsedIsNegative ? "bg-rose-500/20 dark:bg-rose-400/28" : "bg-amber-500/22 dark:bg-amber-400/28";
+        elapsedEdgeClass = elapsedIsNegative ? "bg-rose-500/80" : "bg-amber-500/80";
+      }
+
+      const sign = diffMs > 0 ? "+" : "-";
+      deltaText = `${sign}${formatDurationCompact(absMs)}`;
+      deltaClass = hours < 1 ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : days < 1 ? "bg-sky-500/15 text-sky-700 dark:text-sky-300" : diffMs > 0 ? "bg-amber-500/20 text-amber-800 dark:text-amber-200" : "bg-rose-500/20 text-rose-800 dark:text-rose-200";
+      tooltip = `${t("testSheet.relativeTimeTooltip")}: ${sign}${formatElapsedDhms(absMs)}`;
+    }
+  }
+
+  return { ratioPercent, barColorClass, deltaText, deltaClass, tooltip, elapsedFillPercent, elapsedFillClass, elapsedEdgeClass, elapsedIsNegative };
+}
+
+function getExistingCellTimeVisual(rowIndex: number, colIndex: number): CellTimeVisual | null {
+  return buildCellTimeVisual(colIndex, existingCellValue(rowIndex, colIndex), (c) => existingCellValue(rowIndex, c));
+}
+
+function getNewCellTimeVisual(newRow: CellValue[], colIndex: number): CellTimeVisual | null {
+  return buildCellTimeVisual(colIndex, newRow[colIndex] ?? null, (c) => newRow[c] ?? null);
+}
+
+const STATUS_ICON_COMPONENTS: Record<TestSheetStatusIconKind, typeof Clock> = {
+  pending: Clock,
+  active: PlayCircle,
+  success: CheckCircle2,
+  warning: AlertTriangle,
+  error: XCircle,
+  neutral: CircleDot,
+};
+
+const statusColumnSet = computed(() => {
+  const set = new Set<number>();
+  for (let c = 0; c < props.section.columns.length; c += 1) {
+    const colName = props.section.columns[c] ?? "";
+    const hasCodeMap = Boolean(columnCodeMaps.value.get(c)?.size);
+    if (isStatusLikeColumn(colName, hasCodeMap)) {
+      set.add(c);
+    }
+  }
+  return set;
+});
+
+function getCellStatusIcon(value: CellValue, colIndex: number): { component: typeof Clock; colorClass: string } | null {
+  if (session.value?.showCodeCommentLabels !== true) return null;
+  if (!statusColumnSet.value.has(colIndex)) return null;
+  const codeMap = columnCodeMaps.value.get(colIndex);
+  const meta = resolveStatusIconMeta(value, codeMap);
+  if (!meta) return null;
+  return { component: STATUS_ICON_COMPONENTS[meta.kind], colorClass: meta.colorClass };
+}
+
 function formatCellDisplay(value: CellValue, colIndex?: number): string {
-  if (session.value?.showCodeCommentLabels === false) {
+  if (session.value?.showCodeCommentLabels !== true) {
     return formatCodeCellDisplay(value, undefined);
   }
   const codeMap = colIndex !== undefined ? columnCodeMaps.value.get(colIndex) : undefined;
@@ -469,6 +822,15 @@ function setRange(anchorRow: number, anchorCol: number, focusRow: number, focusC
   });
 }
 
+function syncLinkedAnchorIfActive(visRow: number) {
+  if (!props.isLinkAnchorSection || !session.value?.linkedAnchor) return;
+  if (visRow < 0 || visRow >= totalDataRows.value) return;
+  const resolved = resolveSectionVisualRow(props.section, visRow);
+  const cur = session.value.linkedAnchor;
+  if (cur.sectionId === props.section.id && cur.rowKind === resolved.kind && cur.rowIndex === resolved.index) return;
+  testSheetStore.setLinkedAnchor(props.sessionId, { sectionId: props.section.id, rowKind: resolved.kind, rowIndex: resolved.index }, { preserveFilter: true });
+}
+
 function handleCellPointerDown(event: PointerEvent, visRow: number, visCol: number) {
   if (event.button !== 0) return;
   const col = visibleColumns.value[visCol];
@@ -483,6 +845,7 @@ function handleCellPointerDown(event: PointerEvent, visRow: number, visCol: numb
   } else {
     setRange(visRow, visCol, visRow, visCol);
   }
+  syncLinkedAnchorIfActive(visRow);
   isDraggingSelection.value = true;
 }
 
@@ -565,6 +928,7 @@ function handleRowHeaderPointerDown(event: PointerEvent, visRow: number) {
   } else {
     setRange(visRow, 0, visRow, lastCol);
   }
+  syncLinkedAnchorIfActive(visRow);
   isDraggingRowSelection.value = true;
 }
 
@@ -816,12 +1180,16 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
   const columnSortItems: ContextMenuItem[] = [
     {
       label: t("grid.sortAscending"),
+      icon: ArrowUp,
+      iconClass: "text-blue-600 dark:text-blue-400",
       action: () => {
         testSheetStore.sortSectionColumn(props.sessionId, props.section.id, colName, target.colIndex, "asc", colType);
       },
     },
     {
       label: t("grid.sortDescending"),
+      icon: ArrowDown,
+      iconClass: "text-blue-600 dark:text-blue-400",
       action: () => {
         testSheetStore.sortSectionColumn(props.sessionId, props.section.id, colName, target.colIndex, "desc", colType);
       },
@@ -830,6 +1198,8 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       ? [
           {
             label: t("grid.clearSort"),
+            icon: X,
+            iconClass: "text-muted-foreground",
             action: () => {
               testSheetStore.sortSectionColumn(props.sessionId, props.section.id, null, null, null);
             },
@@ -844,6 +1214,8 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       ? [
           {
             label: t("testSheet.contextHideColumn"),
+            icon: EyeOff,
+            iconClass: "text-slate-500 dark:text-slate-400",
             action: () => {
               testSheetStore.toggleSectionColumnVisibility(props.sessionId, props.section.id, target.colIndex);
             },
@@ -854,6 +1226,8 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       ? [
           {
             label: t("testSheet.columnsPresetOnlyPk"),
+            icon: KeyRound,
+            iconClass: "text-amber-600 dark:text-amber-400",
             action: () => {
               testSheetStore.applySectionColumnPreset(props.sessionId, props.section.id, "only-pk");
             },
@@ -864,6 +1238,8 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       ? [
           {
             label: t("testSheet.contextShowAllColumns"),
+            icon: Eye,
+            iconClass: "text-sky-600 dark:text-sky-400",
             action: () => {
               testSheetStore.applySectionColumnPreset(props.sessionId, props.section.id, "all");
             },
@@ -902,45 +1278,61 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
     ? [
         {
           label: t("testSheet.contextAdjustDate"),
+          icon: CalendarClock,
+          iconClass: "text-indigo-600 dark:text-indigo-400",
           children: [
             {
               label: t("testSheet.contextDatePlus1Hour"),
+              icon: Clock,
+              iconClass: "text-emerald-600 dark:text-emerald-400",
               action: () => {
                 testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { hours: 1 } });
               },
             },
             {
               label: t("testSheet.contextDatePlus1Day"),
+              icon: CalendarPlus,
+              iconClass: "text-emerald-600 dark:text-emerald-400",
               action: () => {
                 testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { days: 1 } });
               },
             },
             {
               label: t("testSheet.contextDatePlus1Month"),
+              icon: CalendarPlus,
+              iconClass: "text-emerald-600 dark:text-emerald-400",
               action: () => {
                 testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { months: 1 } });
               },
             },
             {
               label: t("testSheet.contextDateMinus1Hour"),
+              icon: Clock,
+              iconClass: "text-amber-600 dark:text-amber-400",
               action: () => {
                 testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { hours: -1 } });
               },
             },
             {
               label: t("testSheet.contextDateMinus1Day"),
+              icon: CalendarMinus,
+              iconClass: "text-amber-600 dark:text-amber-400",
               action: () => {
                 testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { days: -1 } });
               },
             },
             {
               label: t("testSheet.contextDateMinus1Month"),
+              icon: CalendarMinus,
+              iconClass: "text-amber-600 dark:text-amber-400",
               action: () => {
                 testSheetStore.adjustDatesInRange(props.sessionId, props.section.id, effectiveRange, visibleColIndexes.value, { delta: { months: -1 } });
               },
             },
             {
               label: t("testSheet.contextDateCustom"),
+              icon: SlidersHorizontal,
+              iconClass: "text-indigo-600 dark:text-indigo-400",
               action: () => {
                 openCustomDateDialog(effectiveRange, selectedColIndex!);
               },
@@ -955,16 +1347,109 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
   }
   if (!sel || !norm) return columnVisibilityItems;
 
+  const smartFillItems: ContextMenuItem[] =
+    editable && !isDeleted && sel
+      ? [
+          {
+            label: t("testSheet.contextSmartFill"),
+            icon: Sparkles,
+            iconClass: "text-violet-600 dark:text-violet-400",
+            children: [
+              ...(parseCodeCommentMap(props.section.columnComments?.[target.colIndex]).size > 0
+                ? [
+                    {
+                      label: t("testSheet.smartFillCodeEnumSeq"),
+                      icon: ListOrdered,
+                      iconClass: "text-violet-600 dark:text-violet-400",
+                      action: () => {
+                        const n = testSheetStore.applySmartFillToRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, "code-enum-seq");
+                        if (n > 0) toast(t("testSheet.smartFillApplied", { count: n }), 2000);
+                      },
+                    },
+                    {
+                      label: t("testSheet.smartFillCodeEnumRandom"),
+                      icon: Shuffle,
+                      iconClass: "text-violet-600 dark:text-violet-400",
+                      action: () => {
+                        const n = testSheetStore.applySmartFillToRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, "code-enum-random");
+                        if (n > 0) toast(t("testSheet.smartFillApplied", { count: n }), 2000);
+                      },
+                    },
+                  ]
+                : []),
+              ...(
+                [
+                  ["mask-phone", "testSheet.smartFillMaskPhone", Shield, "text-amber-600 dark:text-amber-400"],
+                  ["mask-name", "testSheet.smartFillMaskName", User, "text-amber-600 dark:text-amber-400"],
+                  ["mask-email", "testSheet.smartFillMaskEmail", Mail, "text-amber-600 dark:text-amber-400"],
+                  ["mask-address", "testSheet.smartFillMaskAddress", MapPin, "text-amber-600 dark:text-amber-400"],
+                  ["fake-phone", "testSheet.smartFillFakePhone", Phone, "text-emerald-600 dark:text-emerald-400"],
+                  ["fake-name", "testSheet.smartFillFakeName", UserPlus, "text-emerald-600 dark:text-emerald-400"],
+                  ["fake-email", "testSheet.smartFillFakeEmail", Mail, "text-emerald-600 dark:text-emerald-400"],
+                ] as Array<[TestSheetSmartFillMode, string, typeof Shield, string]>
+              ).map(([mode, labelKey, icon, iconClass]) => ({
+                label: t(labelKey),
+                icon: icon,
+                iconClass: iconClass,
+                action: () => {
+                  const n = testSheetStore.applySmartFillToRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, mode);
+                  if (n > 0) toast(t("testSheet.smartFillApplied", { count: n }), 2000);
+                },
+              })),
+            ],
+          },
+        ]
+      : [];
+
+  const rowLinkItems: ContextMenuItem[] = !isTrailingBlank
+    ? [
+        {
+          label: t("testSheet.contextLocateLinkedRows"),
+          icon: Link2,
+          iconClass: "text-sky-600 dark:text-sky-400",
+          action: () => {
+            testSheetStore.setLinkedAnchor(props.sessionId, {
+              sectionId: props.section.id,
+              rowKind: isExisting ? "existing" : "new",
+              rowIndex: resolvedTargetRow.index,
+            });
+            toast(t("testSheet.linkedRowsHighlightedToast"), 2200);
+          },
+        },
+        ...(editable && props.section.editability.allowInsert
+          ? [
+              {
+                label: t("testSheet.contextCascadeCloneRow"),
+                icon: CopyPlus,
+                iconClass: "text-emerald-600 dark:text-emerald-400",
+                action: () => {
+                  const res = testSheetStore.cascadeCloneRow(props.sessionId, props.section.id, isExisting ? "existing" : "new", resolvedTargetRow.index);
+                  if (res.clonedRows > 0) {
+                    toast(t("testSheet.cascadeCloneSuccessToast", { tables: res.clonedTables, rows: res.clonedRows }), 3000);
+                  }
+                },
+              },
+            ]
+          : []),
+      ]
+    : [];
+
   return [
     {
       label: t("testSheet.contextCopyCell"),
+      icon: Copy,
+      iconClass: "text-slate-500 dark:text-slate-400",
       action: copySelectionToClipboard,
     },
+    ...rowLinkItems,
     ...dateAdjustItems,
+    ...smartFillItems,
     ...(editable && !isDeleted
       ? [
           {
             label: t("testSheet.contextSetNull"),
+            icon: Eraser,
+            iconClass: "text-slate-500 dark:text-slate-400",
             action: () => {
               testSheetStore.clearRangeValues(props.sessionId, props.section.id, sel, visibleColIndexes.value);
             },
@@ -975,6 +1460,8 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       ? [
           {
             label: `${t("testSheet.fillDown")} (Ctrl+D)`,
+            icon: ArrowDownToLine,
+            iconClass: "text-blue-600 dark:text-blue-400",
             action: () => {
               testSheetStore.fillDownRange(props.sessionId, props.section.id, sel, visibleColIndexes.value);
             },
@@ -983,24 +1470,32 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       : []),
     {
       label: t("testSheet.styleBold"),
+      icon: Bold,
+      iconClass: "text-foreground",
       action: () => {
         testSheetStore.toggleStyleFlagOnRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, "bold");
       },
     },
     {
       label: t("testSheet.contextHighlightYellow"),
+      icon: Highlighter,
+      iconClass: "text-yellow-500",
       action: () => {
         testSheetStore.applyStyleToRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, { backgroundColor: "#fef08a" });
       },
     },
     {
       label: t("testSheet.contextHighlightGreen"),
+      icon: Highlighter,
+      iconClass: "text-emerald-500",
       action: () => {
         testSheetStore.applyStyleToRange(props.sessionId, props.section.id, sel, visibleColIndexes.value, { backgroundColor: "#bbf7d0" });
       },
     },
     {
       label: t("testSheet.clearFormatting"),
+      icon: RemoveFormatting,
+      iconClass: "text-muted-foreground",
       action: () => {
         testSheetStore.clearFormattingInRange(props.sessionId, props.section.id, sel, visibleColIndexes.value);
       },
@@ -1010,6 +1505,8 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       ? [
           {
             label: t("testSheet.contextRevertCell"),
+            icon: Undo2,
+            iconClass: "text-amber-600 dark:text-amber-400",
             action: () => {
               const orig = props.section.workingRows[canonicalRowIndex]?.[target.colIndex] ?? null;
               testSheetStore.setCellValue(props.sessionId, props.section.id, canonicalRowIndex, target.colIndex, orig);
@@ -1021,6 +1518,8 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       ? [
           {
             label: t("testSheet.addRow"),
+            icon: Plus,
+            iconClass: "text-emerald-600 dark:text-emerald-400",
             action: handleAddRow,
           },
         ]
@@ -1029,6 +1528,8 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       ? [
           {
             label: multiRows ? t("testSheet.contextDeleteSelectedRows", { count: norm.maxRow - norm.minRow + 1 }) : isExisting ? (isDeleted ? t("testSheet.contextRestoreRow") : t("testSheet.contextDeleteRow")) : t("testSheet.contextRemoveDraftRow"),
+            icon: isDeleted && !multiRows ? RotateCcw : Trash2,
+            iconClass: isDeleted && !multiRows ? "text-emerald-600 dark:text-emerald-400" : "text-red-600 dark:text-red-400",
             danger: multiRows || !isDeleted,
             action: () => {
               if (multiRows) {
@@ -1097,6 +1598,24 @@ function startResizeHeight(startEvent: PointerEvent) {
         <span class="font-semibold text-foreground truncate max-w-[280px]" :title="section.title">{{ section.title }}</span>
         <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums">
           {{ t("testSheet.rowCount", { count: section.workingRows.length }) }}
+        </span>
+        <button
+          v-if="hiddenByLinkCount > 0"
+          type="button"
+          class="inline-flex items-center gap-1 rounded border border-sky-400/70 bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-900 hover:bg-sky-200 dark:border-sky-400/60 dark:bg-sky-500/25 dark:text-sky-100 dark:hover:bg-sky-500/35 transition-colors"
+          :title="t('testSheet.linkUnhideRowsBtn')"
+          @click="testSheetStore.toggleLinkFilterOnly(sessionId)"
+        >
+          <Eye class="h-3 w-3" />
+          {{ t("testSheet.linkHiddenRowsCount", { count: hiddenByLinkCount }) }} · {{ t("testSheet.linkUnhideRowsBtn") }}
+        </button>
+        <span v-if="section.linkedOverlayLoading" class="inline-flex items-center gap-1 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] text-sky-800 dark:bg-sky-500/20 dark:text-sky-200">
+          <Loader2 class="h-2.5 w-2.5 animate-spin" />
+          {{ t("testSheet.linkOverlayLoading") }}
+        </span>
+        <span v-else-if="section.linkedOverlayRows?.length" class="inline-flex items-center gap-1 rounded border border-teal-400/60 bg-teal-100 px-1.5 py-0.5 text-[10px] font-medium text-teal-900 dark:border-teal-400/50 dark:bg-teal-500/25 dark:text-teal-100">
+          {{ t("testSheet.linkOverlayCountBadge", { count: section.linkedOverlayRows.length }) }}
+          <template v-if="section.linkedOverlayTruncated"> ({{ t("testSheet.linkOverlayTruncated") }})</template>
         </span>
         <div
           v-if="(section.totalPages ?? 1) > 1 || (section.page ?? 1) > 1 || section.hasMorePages || section.isLoadingPage"
@@ -1348,11 +1867,28 @@ function startResizeHeight(startEvent: PointerEvent) {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="(rowIndex, visRow) in displayedWorkingRowOrder" :key="`row-${rowIndex}`" class="border-b transition-colors hover:bg-muted/20" :class="deletedSet.has(rowIndex) ? 'bg-red-500/10 text-red-700/80 dark:text-red-300/80 line-through' : ''">
+                  <tr
+                    v-for="(rowIndex, visRow) in displayedWorkingRowOrder"
+                    v-show="shouldShowExistingRow(rowIndex)"
+                    :key="`row-${rowIndex}`"
+                    class="border-b transition-colors hover:bg-muted/20"
+                    :class="[
+                      deletedSet.has(rowIndex) ? 'bg-red-500/10 text-red-700/80 dark:text-red-300/80 line-through' : '',
+                      isExistingRowLinked(rowIndex)
+                        ? isLinkAnchorSection
+                          ? 'bg-amber-200/65 hover:bg-amber-200/80 dark:bg-amber-500/30 dark:hover:bg-amber-500/40 shadow-[inset_4px_0_0_#f59e0b]'
+                          : 'bg-sky-200/75 hover:bg-sky-200/90 dark:bg-sky-400/30 dark:hover:bg-sky-400/40 shadow-[inset_4px_0_0_#0284c7] dark:shadow-[inset_4px_0_0_#38bdf8] ring-1 ring-inset ring-sky-500/30 dark:ring-sky-300/40'
+                        : '',
+                    ]"
+                  >
                     <td
                       v-if="pane === 'left'"
                       class="sticky left-0 z-10 border-r bg-background/95 px-2 py-1 text-center font-mono text-[11px] text-muted-foreground cursor-pointer hover:bg-muted"
-                      :class="[deletedSet.has(rowIndex) ? 'bg-red-500/15 text-red-700 dark:text-red-300 font-semibold' : '', normalizedSelection && visRow >= normalizedSelection.minRow && visRow <= normalizedSelection.maxRow ? 'bg-primary/10 text-foreground font-medium' : '']"
+                      :class="[
+                        deletedSet.has(rowIndex) ? 'bg-red-500/15 text-red-700 dark:text-red-300 font-semibold' : '',
+                        isExistingRowLinked(rowIndex) ? (isLinkAnchorSection ? '!bg-amber-300/80 text-amber-950 dark:!bg-amber-500/45 dark:text-amber-50 font-bold' : '!bg-sky-300/80 text-sky-950 dark:!bg-sky-500/45 dark:text-sky-50 font-bold') : '',
+                        normalizedSelection && visRow >= normalizedSelection.minRow && visRow <= normalizedSelection.maxRow ? 'bg-primary/10 text-foreground font-medium' : '',
+                      ]"
                       @pointerdown="handleRowHeaderPointerDown($event, visRow)"
                       @pointerenter="handleRowHeaderPointerEnter(visRow)"
                       @contextmenu="openCellContextMenu($event, visRow, 0)"
@@ -1371,7 +1907,11 @@ function startResizeHeight(startEvent: PointerEvent) {
                         existingCellValue(rowIndex, col.index) === null ? 'text-muted-foreground/60 italic' : 'text-foreground',
                       ]"
                       :style="[getColumnWidthStyle(col.index), getCellInlineCss(visRow, col.index)]"
-                      :title="isCellDirty(rowIndex, col.index) ? `${t('testSheet.baselineValue')}: ${formatCellDisplay(section.baselineRows[rowIndex]?.[col.index] ?? null, col.index)}` : formatCellDisplay(existingCellValue(rowIndex, col.index), col.index)"
+                      :title="
+                        isCellDirty(rowIndex, col.index)
+                          ? `${t('testSheet.baselineValue')}: ${formatCellDisplay(section.baselineRows[rowIndex]?.[col.index] ?? null, col.index)}`
+                          : getExistingCellTimeVisual(rowIndex, col.index)?.tooltip || formatCellDisplay(existingCellValue(rowIndex, col.index), col.index)
+                      "
                       @pointerdown="handleCellPointerDown($event, visRow, visCol)"
                       @pointerenter="handleCellPointerEnter(visRow, visCol)"
                       @dblclick="startInlineEdit(visRow, visCol)"
@@ -1379,12 +1919,49 @@ function startResizeHeight(startEvent: PointerEvent) {
                     >
                       <span v-if="isCellDirty(rowIndex, col.index)" class="pointer-events-none absolute top-0 right-0 h-0 w-0 border-t-[6px] border-l-[6px] border-t-amber-500 border-l-transparent" />
                       <input v-if="isCellEditing(visRow, col.index) && activePane === pane" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
-                      <span v-else>{{ formatCellDisplay(existingCellValue(rowIndex, col.index), col.index) }}</span>
+                      <template v-else>
+                        <div
+                          v-if="getExistingCellTimeVisual(rowIndex, col.index)?.elapsedFillPercent"
+                          class="pointer-events-none absolute inset-y-0 transition-all"
+                          :class="[getExistingCellTimeVisual(rowIndex, col.index)!.elapsedFillClass, getExistingCellTimeVisual(rowIndex, col.index)!.elapsedIsNegative ? 'right-0' : 'left-0']"
+                          :style="{ width: `${getExistingCellTimeVisual(rowIndex, col.index)!.elapsedFillPercent}%` }"
+                        >
+                          <span class="absolute inset-y-0 w-[2px]" :class="[getExistingCellTimeVisual(rowIndex, col.index)!.elapsedEdgeClass, getExistingCellTimeVisual(rowIndex, col.index)!.elapsedIsNegative ? 'left-0' : 'right-0']" />
+                        </div>
+                        <div class="relative z-[1] flex items-center justify-between gap-1.5">
+                          <span class="flex min-w-0 items-center gap-1">
+                            <component
+                              :is="getCellStatusIcon(existingCellValue(rowIndex, col.index), col.index)!.component"
+                              v-if="getCellStatusIcon(existingCellValue(rowIndex, col.index), col.index)"
+                              :class="['h-3.5 w-3.5 shrink-0', getCellStatusIcon(existingCellValue(rowIndex, col.index), col.index)!.colorClass]"
+                            />
+                            <span class="truncate">{{ formatCellDisplay(existingCellValue(rowIndex, col.index), col.index) }}</span>
+                          </span>
+                          <span v-if="getExistingCellTimeVisual(rowIndex, col.index)?.deltaText" class="shrink-0 rounded px-1 py-0 text-[9px] font-sans font-semibold leading-3.5 tabular-nums" :class="getExistingCellTimeVisual(rowIndex, col.index)!.deltaClass">
+                            {{ getExistingCellTimeVisual(rowIndex, col.index)!.deltaText }}
+                          </span>
+                        </div>
+                        <div v-if="getExistingCellTimeVisual(rowIndex, col.index)" class="pointer-events-none absolute inset-x-1 bottom-0.5 h-[2px] rounded-full bg-border/60 dark:bg-white/15 overflow-hidden">
+                          <div class="absolute top-0 bottom-0 w-2 -translate-x-1/2 rounded-full" :class="getExistingCellTimeVisual(rowIndex, col.index)!.barColorClass" :style="{ left: `${Math.max(4, Math.min(96, getExistingCellTimeVisual(rowIndex, col.index)!.ratioPercent))}%` }" />
+                        </div>
+                      </template>
                       <div v-if="isFillHandleCell(visRow, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
                     </td>
                   </tr>
 
-                  <tr v-for="(newRow, newIdx) in section.newRows" :key="`new-${newIdx}`" class="border-b bg-emerald-500/10 hover:bg-emerald-500/15">
+                  <tr
+                    v-for="(newRow, newIdx) in section.newRows"
+                    v-show="shouldShowNewRow(newIdx)"
+                    :key="`new-${newIdx}`"
+                    class="border-b bg-emerald-500/10 hover:bg-emerald-500/15"
+                    :class="
+                      isNewRowLinked(newIdx)
+                        ? isLinkAnchorSection
+                          ? '!bg-amber-200/65 dark:!bg-amber-500/30 shadow-[inset_4px_0_0_#f59e0b]'
+                          : '!bg-sky-200/75 dark:!bg-sky-400/30 shadow-[inset_4px_0_0_#0284c7] dark:shadow-[inset_4px_0_0_#38bdf8] ring-1 ring-inset ring-sky-500/30 dark:ring-sky-300/40'
+                        : ''
+                    "
+                  >
                     <td
                       v-if="pane === 'left'"
                       class="sticky left-0 z-10 border-r bg-emerald-500/15 px-1.5 py-1 text-center font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer"
@@ -1423,8 +2000,45 @@ function startResizeHeight(startEvent: PointerEvent) {
                         class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs"
                         @blur="commitInlineEdit"
                       />
-                      <span v-else>{{ formatCellDisplay(newRow[col.index] ?? null, col.index) }}</span>
+                      <template v-else>
+                        <div
+                          v-if="getNewCellTimeVisual(newRow, col.index)?.elapsedFillPercent"
+                          class="pointer-events-none absolute inset-y-0 transition-all"
+                          :class="[getNewCellTimeVisual(newRow, col.index)!.elapsedFillClass, getNewCellTimeVisual(newRow, col.index)!.elapsedIsNegative ? 'right-0' : 'left-0']"
+                          :style="{ width: `${getNewCellTimeVisual(newRow, col.index)!.elapsedFillPercent}%` }"
+                        >
+                          <span class="absolute inset-y-0 w-[2px]" :class="[getNewCellTimeVisual(newRow, col.index)!.elapsedEdgeClass, getNewCellTimeVisual(newRow, col.index)!.elapsedIsNegative ? 'left-0' : 'right-0']" />
+                        </div>
+                        <div class="relative z-[1] flex items-center justify-between gap-1.5">
+                          <span class="flex min-w-0 items-center gap-1">
+                            <component :is="getCellStatusIcon(newRow[col.index] ?? null, col.index)!.component" v-if="getCellStatusIcon(newRow[col.index] ?? null, col.index)" :class="['h-3.5 w-3.5 shrink-0', getCellStatusIcon(newRow[col.index] ?? null, col.index)!.colorClass]" />
+                            <span class="truncate">{{ formatCellDisplay(newRow[col.index] ?? null, col.index) }}</span>
+                          </span>
+                          <span v-if="getNewCellTimeVisual(newRow, col.index)?.deltaText" class="shrink-0 rounded px-1 py-0 text-[9px] font-sans font-semibold leading-3.5 tabular-nums" :class="getNewCellTimeVisual(newRow, col.index)!.deltaClass">
+                            {{ getNewCellTimeVisual(newRow, col.index)!.deltaText }}
+                          </span>
+                        </div>
+                        <div v-if="getNewCellTimeVisual(newRow, col.index)" class="pointer-events-none absolute inset-x-1 bottom-0.5 h-[2px] rounded-full bg-border/60 dark:bg-white/15 overflow-hidden">
+                          <div class="absolute top-0 bottom-0 w-2 -translate-x-1/2 rounded-full" :class="getNewCellTimeVisual(newRow, col.index)!.barColorClass" :style="{ left: `${Math.max(4, Math.min(96, getNewCellTimeVisual(newRow, col.index)!.ratioPercent))}%` }" />
+                        </div>
+                      </template>
                       <div v-if="isFillHandleCell(section.workingRows.length + newIdx, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
+                    </td>
+                  </tr>
+
+                  <!-- On-demand cross-page linked rows fetched from DB -->
+                  <tr v-for="(ovRow, ovIdx) in section.linkedOverlayRows ?? []" :key="`overlay-${ovIdx}`" class="border-b bg-teal-100/75 dark:bg-teal-500/25 shadow-[inset_4px_0_0_#0d9488] dark:shadow-[inset_4px_0_0_#2dd4bf]" :title="t('testSheet.linkOverlayRowTooltip')">
+                    <td v-if="pane === 'left'" class="sticky left-0 z-10 border-r !bg-teal-200/85 px-1.5 py-1 text-center font-mono text-[9px] font-bold text-teal-950 dark:!bg-teal-600/50 dark:text-teal-50 whitespace-nowrap">
+                      {{ t("testSheet.linkOverlayRowBadge") }}
+                    </td>
+                    <td
+                      v-for="col in visibleColumns"
+                      :key="col.index"
+                      class="max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis"
+                      :class="(ovRow[col.index] ?? null) === null ? 'text-muted-foreground/60 italic' : 'text-foreground'"
+                      :style="getColumnWidthStyle(col.index)"
+                    >
+                      {{ formatCellDisplay(ovRow[col.index] ?? null, col.index) }}
                     </td>
                   </tr>
 
