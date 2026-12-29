@@ -38,6 +38,17 @@ import { getTestSheetSnapshot, saveTestSheetSnapshot } from "@/lib/testSheet/tes
 import { generateSmartFillValue, type TestSheetSmartFillMode } from "@/lib/testSheet/testSheetSmartFill";
 import { getSectionPrimaryKeyColumnIndexes, getSectionVisibleColumnIndexes, mergeTestSheetCellStyle, normalizeVisualRange, readSectionVisualCell, readSectionVisualCellStyle, resolveSectionVisualRow } from "@/lib/testSheet/testSheetSelection";
 import { computeDefaultHiddenColumnIndexes, deriveTestSheetStatementTitle, extractTestSheetStatements } from "@/lib/testSheet/testSheetSql";
+import {
+  analyzeSalesforceSoql,
+  buildSalesforceModstampProbeSql,
+  buildSalesforcePaginatedSoql,
+  computeSalesforceReadOnlyColumnIndexes,
+  ensureSalesforceIdInSoql,
+  extractSalesforceSubqueryChildSections,
+  formatSalesforceColumnCommentWithPicklist,
+  isSalesforceDatabaseType,
+} from "@/lib/testSheet/testSheetSalesforce";
+import { buildSearchEnginePaginatedRequest, isSearchEngineDatabaseType, parseSearchEngineRequest, projectSearchEngineResultWithSchema } from "@/lib/testSheet/testSheetSearchEngine";
 import type { ColumnInfo, ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
 import type { TestSheetActiveSelection, TestSheetCellStyle, TestSheetDiffRow, TestSheetImportPlan, TestSheetLinkedAnchorState, TestSheetSection, TestSheetSectionEditability, TestSheetSession, TestSheetViewMode, TestSheetVisualRange } from "@/types/testSheet";
 
@@ -293,6 +304,7 @@ interface ResolvedStatementMetaResult {
   editability: TestSheetSectionEditability;
   columnComments?: Array<string | undefined>;
   columnTypeLabels?: Array<string | undefined>;
+  salesforceReadOnlyColumnIndexes?: number[];
 }
 
 async function resolveStatementExecutionAndEditability(
@@ -311,6 +323,159 @@ async function resolveStatementExecutionAndEditability(
       editabilityPromise: async () => ({
         editability: { editable: false, reason: "metadata-unavailable", allowInsert: false, allowDelete: false },
       }),
+    };
+  }
+
+  // Dedicated Salesforce SOQL path: avoids generic sqlparser failures on SOQL syntax,
+  // never expands to FIELDS(ALL), and kicks off describe metadata asynchronously so
+  // the SOQL query itself does not wait on a 1MB sObject describe round-trip.
+  if (isSalesforceDatabaseType(effectiveDbType)) {
+    const sfAnalysis = analyzeSalesforceSoql(sql);
+    if (!sfAnalysis.sObject) {
+      return {
+        executedSql: sfAnalysis.cleanedSql || sql,
+        editabilityPromise: async () => ({
+          editability: { editable: false, reason: "metadata-unavailable", allowInsert: false, allowDelete: false },
+        }),
+      };
+    }
+
+    const { sql: idPreparedSql, injectedId } = ensureSalesforceIdInSoql(sfAnalysis.cleanedSql);
+    const sObjectName = sfAnalysis.sObject;
+
+    // Kick off describe metadata fetch immediately in parallel with query execution.
+    const metadataPromise = loadTableMetadata({
+      connectionId: sourceTab.connectionId,
+      database: executionDatabase,
+      schema: undefined,
+      tableName: sObjectName,
+      databaseType: effectiveDbType,
+      driverProfile: conn?.driver_profile,
+      catalog: sourceTab.catalog,
+    }).catch(() => null);
+
+    return {
+      executedSql: idPreparedSql,
+      editabilityPromise: async (result: QueryResult): Promise<ResolvedStatementMetaResult> => {
+        if (injectedId && result.columns.length > 0 && result.columns[0]?.toLowerCase() === "id") {
+          const hidden = new Set(result.hidden_column_indexes ?? []);
+          hidden.add(0);
+          result.hidden_column_indexes = [...hidden];
+        }
+
+        const loaded = await metadataPromise;
+        const metaCols = loaded?.metadata?.columns ?? [];
+        const byLower = new Map<string, ColumnInfo>();
+        for (const col of metaCols) {
+          byLower.set(col.name.toLowerCase(), col);
+        }
+
+        const columnComments = result.columns.map((colName) => {
+          const info = byLower.get(colName.toLowerCase());
+          return info ? formatSalesforceColumnCommentWithPicklist(info) : undefined;
+        });
+        const columnTypeLabels = result.columns.map((colName) => {
+          const info = byLower.get(colName.toLowerCase());
+          return info
+            ? formatMetadataColumnTypeLabel({
+                dataType: info.data_type,
+                characterMaximumLength: info.character_maximum_length,
+                numericPrecision: info.numeric_precision,
+                numericScale: info.numeric_scale,
+              }) || undefined
+            : undefined;
+        });
+        const sourceColumns = result.columns.map((colName) => {
+          if (colName.includes(".")) return undefined;
+          return byLower.get(colName.toLowerCase())?.name ?? colName;
+        });
+
+        const hasIdCol = result.columns.some((c) => c.toLowerCase() === "id");
+        const tableMeta: DataGridTableMeta = {
+          catalog: sourceTab.catalog,
+          database: executionDatabase,
+          schema: undefined,
+          tableName: loaded?.metadata?.tableName || sObjectName,
+          primaryKeys: hasIdCol ? ["Id"] : [],
+          columns: metaCols,
+        };
+        const sfReadOnly = computeSalesforceReadOnlyColumnIndexes(result.columns, metaCols);
+        const editable = !sfAnalysis.hasGroupByOrAggregate && hasIdCol;
+
+        return {
+          editability: {
+            editable,
+            reason: editable ? undefined : sfAnalysis.hasGroupByOrAggregate ? "complex-source" : "no-primary-key",
+            tableMeta,
+            sourceColumns,
+            allowInsert: editable,
+            allowDelete: editable,
+          },
+          columnComments,
+          columnTypeLabels,
+          salesforceReadOnlyColumnIndexes: sfReadOnly,
+        };
+      },
+    };
+  }
+
+  // Dedicated OpenSearch / Elasticsearch / Easysearch path:
+  // Fetches the index `_mapping` schema in parallel with the search request and
+  // projects JSON documents (`_source` / `elasticsearch_raw_body`) into flat,
+  // schema-typed table columns (enabling timeline, chart, sort, diff, and linking).
+  if (isSearchEngineDatabaseType(effectiveDbType)) {
+    const parsedReq = parseSearchEngineRequest(sql);
+    const indexName = parsedReq.indexName || sourceTab.database || "";
+
+    const metadataPromise = indexName
+      ? loadTableMetadata({
+          connectionId: sourceTab.connectionId,
+          database: executionDatabase,
+          schema: undefined,
+          tableName: indexName,
+          databaseType: effectiveDbType,
+          driverProfile: conn?.driver_profile,
+          catalog: sourceTab.catalog,
+        }).catch(() => null)
+      : Promise.resolve(null);
+
+    return {
+      executedSql: sql,
+      editabilityPromise: async (result: QueryResult): Promise<ResolvedStatementMetaResult> => {
+        const loaded = await metadataPromise;
+        const metaCols = loaded?.metadata?.columns ?? [];
+        const projected = projectSearchEngineResultWithSchema(result, metaCols);
+        if (projected) {
+          result.columns = projected.columns;
+          result.column_types = projected.columnTypes;
+          result.rows = projected.rows;
+          if (projected.totalRows !== undefined) {
+            result.affected_rows = projected.totalRows;
+          }
+        }
+        const hasIdCol = result.columns.includes("_id");
+        const tableMeta: DataGridTableMeta | undefined = indexName
+          ? {
+              catalog: sourceTab.catalog,
+              database: executionDatabase,
+              schema: undefined,
+              tableName: loaded?.metadata?.tableName || indexName,
+              primaryKeys: hasIdCol ? ["_id"] : [],
+              columns: metaCols,
+            }
+          : undefined;
+        return {
+          editability: {
+            editable: false,
+            reason: "unsupported",
+            tableMeta,
+            sourceColumns: result.columns.map((c) => c),
+            allowInsert: false,
+            allowDelete: false,
+          },
+          columnTypeLabels: projected?.columnTypeLabels,
+        };
+      },
     };
   }
 
@@ -1278,7 +1443,79 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     knownTotalRows?: number,
     onExecutionId?: (executionId: string) => void,
     shouldAbort?: () => boolean,
-  ): Promise<{ result: QueryResult; hasMorePages: boolean; totalRows?: number; totalPages?: number }> {
+    sfOptions?: { queryAll?: boolean; nextRecordsUrl?: string },
+  ): Promise<{ result: QueryResult; hasMorePages: boolean; totalRows?: number; totalPages?: number; nextRecordsUrl?: string }> {
+    // Dedicated Salesforce SOQL pagination:
+    // - Zero extra COUNT(*) round-trip (Salesforce `/query` returns `totalSize` in `affected_rows`).
+    // - Respects FIELDS(*) LIMIT <= 200 and OFFSET <= 2000; uses QueryLocator cursor beyond 2000.
+    if (isSalesforceDatabaseType(effectiveDbType)) {
+      const sfPlan = buildSalesforcePaginatedSoql(sql, page, pageSize, { queryAll: sfOptions?.queryAll });
+      let raw: QueryResult;
+      if (sfPlan.useQueryLocator && sfOptions?.nextRecordsUrl) {
+        const execId = uuid();
+        onExecutionId?.(execId);
+        raw = await api.executeQuery(connectionId, database, sfPlan.sqlToExecute, schema, execId, {
+          timeoutSecs,
+          maxRows: sfPlan.effectiveLimit,
+          resultSessionId: sfOptions.nextRecordsUrl,
+          catalog,
+        });
+      } else {
+        raw = await executeSingleStatement(connectionId, database, sfPlan.sqlToExecute, schema, catalog, timeoutSecs, sfPlan.effectiveLimit, onExecutionId);
+      }
+
+      const rows = raw.rows.slice(0, sfPlan.effectiveLimit);
+      const serverTotal = typeof raw.affected_rows === "number" && raw.affected_rows >= 0 ? raw.affected_rows : undefined;
+      const totalRows = serverTotal !== undefined && (serverTotal > 0 || rows.length === 0) ? serverTotal : (knownTotalRows ?? (page - 1) * pageSize + rows.length);
+      const totalPages = Math.max(page, Math.ceil(totalRows / pageSize));
+      const hasMorePages = Boolean(raw.has_more) || page < totalPages;
+      return {
+        result: {
+          ...raw,
+          rows,
+        },
+        hasMorePages,
+        totalRows,
+        totalPages,
+        nextRecordsUrl: raw.session_id ?? undefined,
+      };
+    }
+
+    // Dedicated OpenSearch / Elasticsearch / Easysearch pagination:
+    // Injects `from`/`size`/`track_total_hits` into `_search` REST DSL bodies
+    // without issuing a separate SQL `COUNT(*)` query.
+    if (isSearchEngineDatabaseType(effectiveDbType)) {
+      const { sqlToExecute } = buildSearchEnginePaginatedRequest(sql, page, pageSize);
+      const raw = await executeSingleStatement(connectionId, database, sqlToExecute, schema, catalog, timeoutSecs, pageSize, onExecutionId);
+      let serverTotal: number | undefined;
+      if (raw.elasticsearch_raw_body) {
+        try {
+          const parsedBody = JSON.parse(raw.elasticsearch_raw_body) as { hits?: { total?: number | { value?: number } } };
+          const tot = parsedBody?.hits?.total;
+          if (typeof tot === "number") serverTotal = tot;
+          else if (tot && typeof tot === "object" && typeof tot.value === "number") serverTotal = tot.value;
+        } catch {
+          // ignore
+        }
+      }
+      if (serverTotal === undefined && typeof raw.affected_rows === "number" && raw.affected_rows > 0) {
+        serverTotal = raw.affected_rows;
+      }
+      const rows = raw.rows.slice(0, pageSize);
+      const totalRows = serverTotal ?? knownTotalRows ?? (page - 1) * pageSize + rows.length;
+      const totalPages = Math.max(page, Math.ceil(totalRows / pageSize));
+      const hasMorePages = Boolean(raw.has_more) || page < totalPages;
+      return {
+        result: {
+          ...raw,
+          rows,
+        },
+        hasMorePages,
+        totalRows,
+        totalPages,
+      };
+    }
+
     let sqlToRun = sql;
     let stripRowNumCol: string | undefined;
     let countSql: string | undefined;
@@ -1537,27 +1774,40 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         session.exportProgress.currentTitle = extractionTasks[0]?.title ?? "";
       }
 
-      const builtSections: TestSheetSection[] = [];
-      for (const stmt of extractionTasks) {
-        if (isCancelled()) break;
+      const builtSlots: Array<TestSheetSection[] | undefined> = Array.from({ length: extractionTasks.length });
+      let completedTasks = 0;
+      const concurrency = isSalesforceDatabaseType(effectiveDbType) ? Math.min(4, Math.max(1, extractionTasks.length)) : 1;
+      let nextTaskIndex = 0;
+
+      const flushBuiltSections = () => {
+        const flat: TestSheetSection[] = [];
+        for (const slot of builtSlots) {
+          if (slot) flat.push(...slot);
+        }
+        session.sections = flat;
+      };
+
+      const runTask = async (taskIdx: number) => {
+        const stmt = extractionTasks[taskIdx]!;
+        if (isCancelled()) return;
         if (session.exportProgress) {
           session.exportProgress.currentTitle = stmt.title;
         }
         let prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.sql, conn, effectiveDbType, executionDatabase);
-        if (isCancelled()) break;
+        if (isCancelled()) return;
         try {
           const trackExecutionId = (execId: string) => {
             activeExportExecutionIds.set(sessionId, execId);
           };
-          let pageData = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs, undefined, trackExecutionId, isCancelled);
-          if (isCancelled()) break;
+          let pageData = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs, undefined, trackExecutionId, isCancelled, { queryAll: session.salesforceQueryAll });
+          if (isCancelled()) return;
           if (pageData.result.execution_error && stmt.fallbackSql) {
             prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.fallbackSql, conn, effectiveDbType, executionDatabase);
-            if (isCancelled()) break;
-            pageData = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs, undefined, trackExecutionId, isCancelled);
-            if (isCancelled()) break;
+            if (isCancelled()) return;
+            pageData = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, prepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, pageSize, timeoutSecs, undefined, trackExecutionId, isCancelled, { queryAll: session.salesforceQueryAll });
+            if (isCancelled()) return;
           }
-          const { result, hasMorePages, totalRows, totalPages } = pageData;
+          const { result, hasMorePages, totalRows, totalPages, nextRecordsUrl } = pageData;
           const resolvedMeta = await prepared.editabilityPromise(result);
           const editability = resolvedMeta.editability;
           const baselineRows = cloneRows(result.rows as CellValue[][]);
@@ -1566,6 +1816,25 @@ export const useTestSheetStore = defineStore("testSheet", () => {
           const prevSec = previousSections.find((item) => item.statementIndex === stmt.statementIndex && item.title === title);
           const columns = [...result.columns];
           const hiddenColumnIndexes = [...(result.hidden_column_indexes ?? [])];
+
+          // Capture Id -> SystemModstamp map when present for fast Salesforce DB Diff.
+          let lastModstampById: Record<string, string> | undefined;
+          if (isSalesforceDatabaseType(effectiveDbType)) {
+            const idIdx = columns.findIndex((c) => c.toLowerCase() === "id");
+            const modIdx = columns.findIndex((c) => c.toLowerCase() === "systemmodstamp");
+            if (idIdx >= 0 && modIdx >= 0) {
+              const map: Record<string, string> = {};
+              for (const r of workingRows) {
+                const idVal = r[idIdx];
+                const modVal = r[modIdx];
+                if (typeof idVal === "string" && idVal && typeof modVal === "string" && modVal) {
+                  map[idVal] = modVal;
+                }
+              }
+              if (Object.keys(map).length > 0) lastModstampById = map;
+            }
+          }
+
           const candidateSection: TestSheetSection = {
             id: uuid(),
             statementIndex: stmt.statementIndex,
@@ -1597,6 +1866,9 @@ export const useTestSheetStore = defineStore("testSheet", () => {
             hasMorePages,
             totalRows,
             totalPages,
+            nextRecordsUrl,
+            salesforceReadOnlyColumnIndexes: resolvedMeta.salesforceReadOnlyColumnIndexes,
+            lastModstampById,
           };
           if (prevSec && prevSec.columns.join("\0") === columns.join("\0") && prevSec.userHiddenColumnIndexes?.length) {
             const backendHidden = new Set(hiddenColumnIndexes);
@@ -1614,51 +1886,78 @@ export const useTestSheetStore = defineStore("testSheet", () => {
               columnMetadata: editability.tableMeta?.columns,
             });
           }
-          builtSections.push(candidateSection);
+
+          const slotSections: TestSheetSection[] = [candidateSection];
+          if (isSalesforceDatabaseType(effectiveDbType) && !result.execution_error) {
+            const subqueryChildren = extractSalesforceSubqueryChildSections(candidateSection, uuid);
+            if (subqueryChildren.length > 0) {
+              slotSections.push(...subqueryChildren);
+            }
+          }
+          builtSlots[taskIdx] = slotSections;
         } catch (err) {
-          if (isCancelled()) break;
-          builtSections.push({
-            id: uuid(),
-            statementIndex: stmt.statementIndex,
-            sql: stmt.sql,
-            executedSql: prepared.executedSql,
-            title: stmt.title,
-            columns: [],
-            columnTypes: [],
-            hiddenColumnIndexes: [],
-            userHiddenColumnIndexes: [],
-            baselineRows: [],
-            workingRows: [],
-            dirtyRows: {},
-            deletedRows: [],
-            newRows: [],
-            cellStyles: {},
-            newRowStyles: {},
-            columnWidths: {},
-            editability: { editable: false, reason: "error", allowInsert: false, allowDelete: false },
-            customKeyColumns: [],
-            error: err instanceof Error ? err.message : String(err),
-            executionTimeMs: 0,
-            collapsed: false,
-            heightPx: 180,
-            page: 1,
-            pageSize,
-            hasMorePages: false,
-          });
+          if (isCancelled()) return;
+          builtSlots[taskIdx] = [
+            {
+              id: uuid(),
+              statementIndex: stmt.statementIndex,
+              sql: stmt.sql,
+              executedSql: prepared.executedSql,
+              title: stmt.title,
+              columns: [],
+              columnTypes: [],
+              hiddenColumnIndexes: [],
+              userHiddenColumnIndexes: [],
+              baselineRows: [],
+              workingRows: [],
+              dirtyRows: {},
+              deletedRows: [],
+              newRows: [],
+              cellStyles: {},
+              newRowStyles: {},
+              columnWidths: {},
+              editability: { editable: false, reason: "error", allowInsert: false, allowDelete: false },
+              customKeyColumns: [],
+              error: err instanceof Error ? err.message : String(err),
+              executionTimeMs: 0,
+              collapsed: false,
+              heightPx: 180,
+              page: 1,
+              pageSize,
+              hasMorePages: false,
+            },
+          ];
         }
 
-        const completed = builtSections.length;
+        completedTasks += 1;
         const elapsedMs = Date.now() - startedAt;
-        const avgPerStmt = completed > 0 ? elapsedMs / completed : 0;
-        const remaining = extractionTasks.length - completed;
+        const avgPerStmt = completedTasks > 0 ? elapsedMs / completedTasks : 0;
+        const remaining = extractionTasks.length - completedTasks;
         session.exportProgress = {
           totalStatements: extractionTasks.length,
-          completedStatements: completed,
+          completedStatements: completedTasks,
           currentTitle: stmt.title,
           startedAt,
           estimatedRemainingMs: remaining > 0 ? Math.round(avgPerStmt * remaining) : 0,
         };
-        session.sections = [...builtSections];
+        flushBuiltSections();
+      };
+
+      if (concurrency <= 1) {
+        for (let i = 0; i < extractionTasks.length; i += 1) {
+          if (isCancelled()) break;
+          await runTask(i);
+        }
+      } else {
+        const workers = Array.from({ length: concurrency }, async () => {
+          while (!isCancelled()) {
+            const idx = nextTaskIndex;
+            nextTaskIndex += 1;
+            if (idx >= extractionTasks.length) break;
+            await runTask(idx);
+          }
+        });
+        await Promise.all(workers);
       }
       session.exportedAt = Date.now();
       return session;
@@ -1682,15 +1981,30 @@ export const useTestSheetStore = defineStore("testSheet", () => {
 
     sec.isLoadingPage = true;
     try {
-      const { result, hasMorePages, totalRows, totalPages } = await fetchPaginatedStatementPage(session.connectionId, session.database, sec.executedSql, session.databaseType, session.schema, session.catalog, targetPage, pageSize, timeoutSecs, sec.totalRows);
+      const { result, hasMorePages, totalRows, totalPages, nextRecordsUrl } = await fetchPaginatedStatementPage(session.connectionId, session.database, sec.executedSql, session.databaseType, session.schema, session.catalog, targetPage, pageSize, timeoutSecs, sec.totalRows, undefined, undefined, {
+        queryAll: session.salesforceQueryAll,
+        nextRecordsUrl: targetPage > (sec.page ?? 1) ? sec.nextRecordsUrl : undefined,
+      });
       if (result.execution_error) {
         throw new Error(formatError(result.error));
+      }
+      if (isSearchEngineDatabaseType(session.databaseType)) {
+        const projected = projectSearchEngineResultWithSchema(result, sec.editability.tableMeta?.columns ?? []);
+        if (projected) {
+          result.columns = projected.columns;
+          result.column_types = projected.columnTypes;
+          result.rows = projected.rows;
+          sec.columns = [...projected.columns];
+          sec.columnTypes = [...projected.columnTypes];
+          sec.columnTypeLabels = projected.columnTypeLabels;
+        }
       }
       sec.page = targetPage;
       sec.pageSize = pageSize;
       sec.hasMorePages = hasMorePages;
       if (totalRows !== undefined) sec.totalRows = totalRows;
       if (totalPages !== undefined) sec.totalPages = totalPages;
+      if (nextRecordsUrl !== undefined) sec.nextRecordsUrl = nextRecordsUrl;
       sec.baselineRows = cloneRows(result.rows as CellValue[][]);
       sec.workingRows = cloneRows(result.rows as CellValue[][]);
       sec.dirtyRows = {};
@@ -1720,16 +2034,57 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     const settingsStore = useSettingsStore();
     const conn = connectionStore.getConfig(session.connectionId);
     const timeoutSecs = queryTimeoutSecsForConnection(conn, settingsStore.editorSettings.globalQueryTimeoutSecs);
-    const targets = sectionId ? session.sections.filter((sec) => sec.id === sectionId) : session.sections;
+    const targets = (sectionId ? session.sections.filter((sec) => sec.id === sectionId) : session.sections).filter((sec) => !sec.isSubqueryChild);
 
     queryStore.activateTestSheetTab(sessionId);
     session.isDiffing = true;
     try {
-      for (const section of targets) {
+      const diffOneSection = async (section: TestSheetSection) => {
         try {
           const page = Math.max(1, section.page ?? 1);
           const pageSize = normalizeTestSheetPageSize(section.pageSize ?? session.pageSize);
-          const { result: latestResult } = await fetchPaginatedStatementPage(session.connectionId, session.database, section.executedSql || section.sql, session.databaseType, session.schema, session.catalog, page, pageSize, timeoutSecs, section.totalRows);
+
+          // Fast Salesforce SystemModstamp probe: when the section has cached modstamps,
+          // no local edits/deletes/inserts, and all org records match their last modstamp,
+          // skip the full-width SOQL re-fetch.
+          if (isSalesforceDatabaseType(session.databaseType) && section.lastModstampById && section.editability.tableMeta?.tableName && sectionChangeCounts(section).total === 0) {
+            const cachedIds = Object.keys(section.lastModstampById);
+            const probeSql = buildSalesforceModstampProbeSql(section.editability.tableMeta.tableName, cachedIds, session.salesforceQueryAll);
+            if (probeSql) {
+              try {
+                const probeRes = await executeSingleStatement(session.connectionId, session.database, probeSql, session.schema, session.catalog, timeoutSecs, cachedIds.length + 1);
+                if (!probeRes.execution_error && probeRes.rows.length === cachedIds.length) {
+                  let allUnchanged = true;
+                  for (const row of probeRes.rows) {
+                    const id = String(row[0] ?? "");
+                    const mod = String(row[1] ?? "");
+                    if (!id || section.lastModstampById[id] !== mod) {
+                      allUnchanged = false;
+                      break;
+                    }
+                  }
+                  if (allUnchanged) {
+                    section.diff = computeTestSheetSectionDiff({
+                      baselineColumns: section.columns,
+                      baselineRows: buildDisplayedRowsForDiff(section),
+                      latestColumns: section.columns,
+                      latestRows: section.baselineRows,
+                      hiddenColumnIndexes: section.hiddenColumnIndexes,
+                      keyColumns: section.editability.tableMeta?.primaryKeys,
+                      customKeyColumns: section.customKeyColumns,
+                    });
+                    return;
+                  }
+                }
+              } catch {
+                // Fall back to full section re-fetch if SystemModstamp probe fails.
+              }
+            }
+          }
+
+          const { result: latestResult } = await fetchPaginatedStatementPage(session.connectionId, session.database, section.executedSql || section.sql, session.databaseType, session.schema, session.catalog, page, pageSize, timeoutSecs, section.totalRows, undefined, undefined, {
+            queryAll: session.salesforceQueryAll,
+          });
           if (latestResult.execution_error) {
             section.diff = {
               computedAt: Date.now(),
@@ -1744,7 +2099,15 @@ export const useTestSheetStore = defineStore("testSheet", () => {
               rows: [],
               error: formatError(latestResult.error) || "Diff query execution failed",
             };
-            continue;
+            return;
+          }
+          if (isSearchEngineDatabaseType(session.databaseType)) {
+            const projected = projectSearchEngineResultWithSchema(latestResult, section.editability.tableMeta?.columns ?? []);
+            if (projected) {
+              latestResult.columns = projected.columns;
+              latestResult.column_types = projected.columnTypes;
+              latestResult.rows = projected.rows;
+            }
           }
           section.diff = computeTestSheetSectionDiff({
             baselineColumns: section.columns,
@@ -1770,6 +2133,24 @@ export const useTestSheetStore = defineStore("testSheet", () => {
             error: err instanceof Error ? err.message : String(err),
           };
         }
+      };
+
+      if (isSalesforceDatabaseType(session.databaseType) && targets.length > 1) {
+        let nextIdx = 0;
+        const diffConcurrency = Math.min(4, targets.length);
+        await Promise.all(
+          Array.from({ length: diffConcurrency }, async () => {
+            while (nextIdx < targets.length) {
+              const cur = nextIdx;
+              nextIdx += 1;
+              await diffOneSection(targets[cur]!);
+            }
+          }),
+        );
+      } else {
+        for (const section of targets) {
+          await diffOneSection(section);
+        }
       }
       session.lastDiffAt = Date.now();
       session.viewMode = "diff";
@@ -1777,6 +2158,13 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     } finally {
       session.isDiffing = false;
     }
+  }
+
+  async function toggleSalesforceQueryAll(sessionId: string): Promise<void> {
+    const session = sessions.value[sessionId];
+    if (!session || session.isExporting || !isSalesforceDatabaseType(session.databaseType)) return;
+    session.salesforceQueryAll = !session.salesforceQueryAll;
+    await exportFromQueryTab(session.sourceTabId, session.sourceSql, session.pageSize);
   }
 
   async function refreshBaseline(sessionId: string, sectionId?: string): Promise<void> {
@@ -2166,7 +2554,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
 
     await Promise.all(
       targets.map(async (target) => {
-        const sql = buildLinkedOverlayQuerySql(target, session.databaseType, LINKED_OVERLAY_LIMIT);
+        const sql = buildLinkedOverlayQuerySql(target, session.databaseType, LINKED_OVERLAY_LIMIT, { queryAll: session.salesforceQueryAll });
         const sec = session.sections.find((s) => s.id === target.sectionId);
         if (!sql || !sec) {
           if (sec) sec.linkedOverlayLoading = false;
@@ -2533,6 +2921,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     rebalanceSectionHeights,
     loadSectionPage,
     setSessionPageSize,
+    toggleSalesforceQueryAll,
     diffSession,
     refreshBaseline,
     commitImport,

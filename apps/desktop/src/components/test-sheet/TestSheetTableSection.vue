@@ -961,6 +961,13 @@ function startInlineEdit(visRow: number, visCol: number, seedText?: string) {
   if (!col) return;
   const resolved = resolveSectionVisualRow(props.section, visRow);
   if (resolved.kind === "existing" && deletedSet.value.has(resolved.index)) return;
+  // Block editing read-only Salesforce columns (Id, dotted parent columns, updateable=false).
+  if (props.section.salesforceReadOnlyColumnIndexes?.includes(col.index)) {
+    const colName = props.section.columns[col.index] ?? "";
+    if (resolved.kind === "existing" || colName.toLowerCase() === "id" || colName.includes(".")) {
+      return;
+    }
+  }
 
   setRange(visRow, visCol, visRow, visCol);
   editingCell.value = { visRow, colIndex: col.index };

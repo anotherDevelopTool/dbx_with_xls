@@ -102,7 +102,7 @@ function clampPosition(left: number, top: number) {
   };
 }
 
-const positionStyle = computed<Record<string, string>>(() => {
+const positionStyle = computed((): Record<string, string> => {
   void containerTick.value;
   if (dragPos.value) {
     return {

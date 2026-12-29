@@ -6820,6 +6820,35 @@ pub async fn execute_statements_in_transaction_on_pool_typed_with_control(
                 .await
                 .map_err(Into::into)
         }
+        Some(BatchTransactionPath::Salesforce(client)) => {
+            let ctrl_ref = ctrl.as_ref();
+            let total = statements.len();
+            let res = client
+                .execute_dml_batch(
+                    statements,
+                    |completed, total_steps, affected| {
+                        if let Some(c) = ctrl_ref {
+                            c.emit_running(completed, total_steps, affected);
+                        }
+                    },
+                    || ctrl_ref.map(|c| c.is_cancelled()).unwrap_or(false),
+                )
+                .await;
+            match &res {
+                Ok(qr) => {
+                    if let Some(c) = ctrl_ref {
+                        c.emit_terminal("committed", total, total, qr.affected_rows, None);
+                    }
+                }
+                Err(err) => {
+                    if let Some(c) = ctrl_ref {
+                        let status = if c.is_cancelled() { "cancelled" } else { "failed" };
+                        c.emit_terminal(status, 0, total, 0, Some(err.clone()));
+                    }
+                }
+            }
+            res.map_err(Into::into)
+        }
         Some(BatchTransactionPath::Unsupported) => Err(
             "The active backend cannot provide a rollbackable transaction for a batch; run without use_transaction."
                 .to_string()
@@ -6860,6 +6889,7 @@ enum BatchTransactionPath {
     Mysql(db::mysql::MySqlPool),
     Sqlite(db::sqlite::SqliteHandle),
     Agent(Arc<crate::db::agent_driver::PooledAgentClient>),
+    Salesforce(db::salesforce_driver::SfClient),
     Explicit,
     Unsupported,
 }
@@ -6871,6 +6901,7 @@ fn batch_transaction_path(pool: &PoolKind) -> BatchTransactionPath {
         PoolKind::Sqlite(pool) => BatchTransactionPath::Sqlite(pool.clone()),
         PoolKind::SqlServer(_) => BatchTransactionPath::Explicit,
         PoolKind::Agent(client) => BatchTransactionPath::Agent(client.clone()),
+        PoolKind::Salesforce(client) => BatchTransactionPath::Salesforce(client.clone()),
         PoolKind::MessageQueue
         | PoolKind::Nacos
         | PoolKind::PluginConnection(_)
@@ -6891,7 +6922,6 @@ fn batch_transaction_path(pool: &PoolKind) -> BatchTransactionPath {
         | PoolKind::Solr(_)
         | PoolKind::CouchDb(_)
         | PoolKind::Meilisearch(_)
-        | PoolKind::Salesforce(_)
         | PoolKind::VectorDb(_)
         | PoolKind::InfluxDb(_)
         | PoolKind::InfluxDb3(_)
@@ -7545,7 +7575,7 @@ pub async fn execute_upsert_in_transaction_with_control(
         Some(BatchTransactionPath::Agent(_)) => {
             exec_upsert_tx_manual(state, connection_id, database, steps, schema, catalog, start).await
         }
-        Some(BatchTransactionPath::Unsupported) => {
+        Some(BatchTransactionPath::Salesforce(_)) | Some(BatchTransactionPath::Unsupported) => {
             Err("The active backend cannot provide a rollbackable transaction for full sync.".to_string())
         }
         None => Err("Connection not found for transaction".to_string()),

@@ -11,6 +11,7 @@ export interface TestSheetCommitExecutionOptions {
 }
 import type { DataGridSaveStatementOptions } from "@/lib/dataGrid/dataGridSql";
 import { resolveFullSyncRowsWithAutoPrimaryKeys, resolveNewRowsWithAutoPrimaryKeys } from "@/lib/testSheet/testSheetPkGenerator";
+import { isSalesforceDatabaseType } from "@/lib/testSheet/testSheetSalesforce";
 import type { ConnectionConfig, DatabaseType } from "@/types/database";
 import type { TestSheetImportPlan, TestSheetImportSectionPlan, TestSheetSection, TestSheetSectionChangeCounts, TestSheetSession } from "@/types/testSheet";
 
@@ -80,12 +81,15 @@ export async function buildTestSheetImportPlan(session: TestSheetSession, ordere
       continue;
     }
 
+    const dbType = (connection?.db_type ?? session.databaseType) as DatabaseType | undefined;
+    const isSalesforce = isSalesforceDatabaseType(dbType);
     const dirtyEntries: Array<[number, Array<[number, CellValue]>]> = Object.entries(section.dirtyRows).map(([rowKey, cols]) => [Number(rowKey), Object.entries(cols).map(([colKey, value]) => [Number(colKey), value] as [number, CellValue])]);
 
-    const { resolvedNewRows, generatedPkEdits, generatedCount } = resolveNewRowsWithAutoPrimaryKeys(section);
+    // Never auto-generate client-side primary keys for Salesforce `Id` (server-generated 18-char Id).
+    const { resolvedNewRows, generatedPkEdits, generatedCount } = isSalesforce ? { resolvedNewRows: section.newRows.map((r) => [...r]), generatedPkEdits: {}, generatedCount: 0 } : resolveNewRowsWithAutoPrimaryKeys(section);
 
     const stmtOptions: DataGridSaveStatementOptions = {
-      databaseType: (connection?.db_type ?? session.databaseType) as DatabaseType | undefined,
+      databaseType: dbType,
       serverVersion: connection?.database_info?.productVersion,
       tableMeta,
       columns: section.columns,
@@ -101,6 +105,26 @@ export async function buildTestSheetImportPlan(session: TestSheetSession, ordere
     if (prepared.validationError) {
       hasValidationError = true;
     }
+
+    // Track Salesforce insert statement positions so server-generated Ids backfill into newRows.
+    let salesforceInsertTargets: TestSheetImportSectionPlan["salesforceInsertTargets"];
+    if (isSalesforce && resolvedNewRows.length > 0) {
+      const idColIndex = section.columns.findIndex((c) => c.toLowerCase() === "id");
+      if (idColIndex >= 0) {
+        const targets: NonNullable<TestSheetImportSectionPlan["salesforceInsertTargets"]> = [];
+        let newRowCursor = 0;
+        prepared.statements.forEach((stmt, localStmtIndex) => {
+          if (stmt.includes('"op":"insert"')) {
+            if (newRowCursor < resolvedNewRows.length) {
+              targets.push({ localStmtIndex, rowKind: "new", rowIndex: newRowCursor, idColIndex });
+              newRowCursor += 1;
+            }
+          }
+        });
+        if (targets.length > 0) salesforceInsertTargets = targets;
+      }
+    }
+
     totalStatements += prepared.statements.length;
     plans.push({
       sectionId: section.id,
@@ -114,6 +138,7 @@ export async function buildTestSheetImportPlan(session: TestSheetSession, ordere
       boundStatements: prepared.boundStatements,
       executionSchema: prepared.executionSchema,
       generatedPkEdits: generatedCount > 0 ? generatedPkEdits : undefined,
+      salesforceInsertTargets,
       validationError: prepared.validationError,
     });
   }
@@ -173,9 +198,50 @@ export async function executeTestSheetImportPlan(session: TestSheetSession, plan
     const result = options?.executionId
       ? await api.executeInTransaction(session.connectionId, session.database, allStatements, executionSchema, session.catalog, allBoundStatements, options.executionId)
       : await api.executeInTransaction(session.connectionId, session.database, allStatements, executionSchema, session.catalog, allBoundStatements);
+    applySalesforceCreatedIdsToPlan(plan, result?.rows);
     return { affectedRows: result?.affected_rows ?? 0 };
   } finally {
     unlisten?.();
+  }
+}
+
+/**
+ * Maps `[statement_index, "insert", object, new_id]` rows returned by
+ * Salesforce SObject Collections batch DML back onto `generatedPkEdits` /
+ * `generatedWorkingPkEdits` so `commitImport` backfills and highlights the
+ * server-generated 18-char `Id` cells in the grid.
+ */
+function applySalesforceCreatedIdsToPlan(plan: TestSheetImportPlan, resultRows?: CellValue[][]): void {
+  if (!resultRows || resultRows.length === 0) return;
+  const createdByGlobalStmt = new Map<number, string>();
+  for (const row of resultRows) {
+    const stmtIdx = Number(row[0]);
+    const op = String(row[1] ?? "");
+    const newId = String(row[3] ?? "");
+    if (Number.isFinite(stmtIdx) && op === "insert" && newId) {
+      createdByGlobalStmt.set(stmtIdx, newId);
+    }
+  }
+  if (createdByGlobalStmt.size === 0) return;
+
+  let offset = 0;
+  for (const secPlan of plan.sections) {
+    if (secPlan.salesforceInsertTargets?.length) {
+      for (const target of secPlan.salesforceInsertTargets) {
+        const newId = createdByGlobalStmt.get(offset + target.localStmtIndex);
+        if (!newId) continue;
+        if (target.rowKind === "existing") {
+          if (!secPlan.generatedWorkingPkEdits) secPlan.generatedWorkingPkEdits = {};
+          if (!secPlan.generatedWorkingPkEdits[target.rowIndex]) secPlan.generatedWorkingPkEdits[target.rowIndex] = {};
+          secPlan.generatedWorkingPkEdits[target.rowIndex]![target.idColIndex] = newId;
+        } else {
+          if (!secPlan.generatedPkEdits) secPlan.generatedPkEdits = {};
+          if (!secPlan.generatedPkEdits[target.rowIndex]) secPlan.generatedPkEdits[target.rowIndex] = {};
+          secPlan.generatedPkEdits[target.rowIndex]![target.idColIndex] = newId;
+        }
+      }
+    }
+    offset += secPlan.statements.length;
   }
 }
 
@@ -237,6 +303,98 @@ export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orde
 
     for (const row of section.newRows) {
       activeScreenRows.push([...row]);
+    }
+
+    const dbType = (connection?.db_type ?? session.databaseType) as DatabaseType | undefined;
+    if (isSalesforceDatabaseType(dbType)) {
+      // Salesforce Full Sync (pure Upsert, zero DELETEs, zero client-side Id generation):
+      // - Rows with a non-empty Id -> SObject Collections PATCH (update)
+      // - Rows with an empty Id    -> SObject Collections POST (insert + server Id backfill)
+      const idColIndex = section.columns.findIndex((c) => c.toLowerCase() === "id");
+      const updateRows: CellValue[][] = [];
+      const updateDirtyEntries: Array<[number, Array<[number, CellValue]>]> = [];
+      const insertRows: CellValue[][] = [];
+      const insertTargetMeta: Array<{ rowKind: "existing" | "new"; rowIndex: number }> = [];
+
+      const workingActiveCount = workingRowSourceIndexes.length;
+      for (let i = 0; i < activeScreenRows.length; i += 1) {
+        const row = activeScreenRows[i]!;
+        const rowKind: "existing" | "new" = i < workingActiveCount ? "existing" : "new";
+        const rowIndex = rowKind === "existing" ? workingRowSourceIndexes[i]! : i - workingActiveCount;
+        const rawId = idColIndex >= 0 ? row[idColIndex] : null;
+        const hasId = typeof rawId === "string" && rawId.trim().length > 0;
+        if (hasId) {
+          const localIdx = updateRows.length;
+          updateRows.push(row);
+          const colChanges: Array<[number, CellValue]> = [];
+          for (let colIdx = 0; colIdx < section.columns.length; colIdx += 1) {
+            if (colIdx === idColIndex) continue;
+            colChanges.push([colIdx, row[colIdx] ?? null]);
+          }
+          updateDirtyEntries.push([localIdx, colChanges]);
+        } else {
+          insertRows.push(row);
+          insertTargetMeta.push({ rowKind, rowIndex });
+        }
+      }
+
+      const prepared = await api.prepareDataGridSave(
+        {
+          databaseType: dbType,
+          serverVersion: connection?.database_info?.productVersion,
+          tableMeta,
+          columns: section.columns,
+          sourceColumns: section.editability.sourceColumns,
+          rows: updateRows,
+          dirtyRows: updateDirtyEntries,
+          deletedRows: [],
+          newRows: insertRows,
+          includeDatabaseName: options.includeDatabaseName ?? false,
+        },
+        connection?.driver_profile,
+        TEST_SHEET_BATCH_SIZE,
+      );
+      if (prepared.validationError) {
+        hasValidationError = true;
+      }
+
+      const salesforceInsertTargets: NonNullable<TestSheetImportSectionPlan["salesforceInsertTargets"]> = [];
+      if (idColIndex >= 0 && insertTargetMeta.length > 0) {
+        let insertCursor = 0;
+        prepared.statements.forEach((stmt, localStmtIndex) => {
+          if (stmt.includes('"op":"insert"') && insertCursor < insertTargetMeta.length) {
+            const meta = insertTargetMeta[insertCursor]!;
+            salesforceInsertTargets.push({
+              localStmtIndex,
+              rowKind: meta.rowKind,
+              rowIndex: meta.rowIndex,
+              idColIndex,
+            });
+            insertCursor += 1;
+          }
+        });
+      }
+
+      totalStatements += prepared.statements.length;
+      plans.push({
+        sectionId: section.id,
+        title: section.title,
+        tableName: tableMeta.tableName,
+        schema: tableMeta.schema,
+        counts: {
+          updates: updateRows.length,
+          inserts: insertRows.length,
+          deletes: 0,
+          total: updateRows.length + insertRows.length,
+        },
+        statements: prepared.statements,
+        rollbackStatements: [],
+        keylessGuards: [],
+        executionSchema: prepared.executionSchema,
+        salesforceInsertTargets: salesforceInsertTargets.length > 0 ? salesforceInsertTargets : undefined,
+        validationError: prepared.validationError,
+      });
+      continue;
     }
 
     const { resolvedRows, generatedNewPkEdits, generatedWorkingPkEdits } = resolveFullSyncRowsWithAutoPrimaryKeys(section, activeScreenRows, workingRowSourceIndexes);
@@ -310,6 +468,12 @@ export async function executeTestSheetFullSyncPlan(session: TestSheetSession, pl
   if (plan.hasValidationError) {
     const firstError = plan.sections.find((sec) => sec.validationError)?.validationError;
     throw new Error(firstError ?? "Full sync validation failed.");
+  }
+
+  // Salesforce Full Sync uses `DBX SALESFORCE DML` statements executed via
+  // SObject Collections (200 records/call) in `executeInTransaction`.
+  if (isSalesforceDatabaseType(session.databaseType)) {
+    return executeTestSheetImportPlan(session, plan, options);
   }
 
   const allSteps = plan.sections.flatMap((sec) => sec.upsertSteps ?? []);

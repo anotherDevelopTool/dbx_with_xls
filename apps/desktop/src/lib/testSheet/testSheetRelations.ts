@@ -1,6 +1,7 @@
 import type { CellValue } from "@/lib/dataGrid/cellValue";
 import { resolveNewRowsWithAutoPrimaryKeys } from "@/lib/testSheet/testSheetPkGenerator";
 import { getSectionPrimaryKeyColumnIndexes } from "@/lib/testSheet/testSheetSelection";
+import { isSalesforceDatabaseType, parseSalesforceColumnExtra } from "@/lib/testSheet/testSheetSalesforce";
 import type { TestSheetSection, TestSheetSession } from "@/types/testSheet";
 
 export interface TestSheetTableRelation {
@@ -118,6 +119,18 @@ export function inferTestSheetRelations(sections: readonly TestSheetSection[], s
     }
   }
 
+  // 0. Explicit parent-to-child SOQL subquery split sections
+  const sectionById = new Map<string, TestSheetSection>(sections.map((s) => [s.id, s]));
+  for (const sec of sections) {
+    if (!sec.isSubqueryChild || !sec.parentSectionId) continue;
+    const parentSec = sectionById.get(sec.parentSectionId);
+    if (!parentSec) continue;
+    const parentIdIdx = findColumnIndex(parentSec, "id");
+    if (parentIdIdx >= 0 && sec.columns.length > 0) {
+      addRelation(parentSec, parentIdIdx, sec, 0, "pk-column");
+    }
+  }
+
   // 1. Parse alias -> table mappings and equality predicates from sourceSql
   if (sourceSql) {
     const aliasToTable = new Map<string, string>();
@@ -169,6 +182,43 @@ export function inferTestSheetRelations(sections: readonly TestSheetSection[], s
     }
   }
 
+  // 3. Salesforce metadata `referenceTo` & `<sObject>Id` convention (handles generic `Id` PKs)
+  for (const sec of sections) {
+    const metaCols = sec.editability.tableMeta?.columns ?? [];
+    const metaByLower = new Map(metaCols.map((c) => [c.name.toLowerCase(), c]));
+    for (let colIdx = 0; colIdx < sec.columns.length; colIdx += 1) {
+      const rawCol = sec.editability.sourceColumns?.[colIdx] ?? sec.columns[colIdx] ?? "";
+      const normCol = normalizeIdent(rawCol);
+      if (!normCol || normCol === "id" || normCol.includes(".")) continue;
+
+      const meta = metaByLower.get(normCol);
+      const extra = parseSalesforceColumnExtra(meta?.extra);
+      let matchedViaMetadata = false;
+      if (extra.referenceTo && extra.referenceTo.length > 0) {
+        for (const targetObj of extra.referenceTo) {
+          const targetSec = sectionByTable.get(normalizeIdent(targetObj));
+          if (!targetSec || targetSec.id === sec.id) continue;
+          const targetIdIdx = findColumnIndex(targetSec, "id");
+          if (targetIdIdx >= 0) {
+            addRelation(sec, colIdx, targetSec, targetIdIdx, "pk-column");
+            matchedViaMetadata = true;
+          }
+        }
+      }
+
+      if (!matchedViaMetadata && normCol.endsWith("id") && normCol.length > 2) {
+        const stem = normCol.slice(0, -2);
+        const targetSec = sectionByTable.get(stem);
+        if (targetSec && targetSec.id !== sec.id) {
+          const targetIdIdx = findColumnIndex(targetSec, "id");
+          if (targetIdIdx >= 0) {
+            addRelation(sec, colIdx, targetSec, targetIdIdx, "pk-column");
+          }
+        }
+      }
+    }
+  }
+
   return relations;
 }
 
@@ -178,6 +228,7 @@ export interface LinkedOverlayQueryTarget {
   schema?: string;
   joinColName: string;
   values: string[];
+  selectColumns?: string[];
 }
 
 function quoteSqlIdent(ident: string, dbType?: string): string {
@@ -195,13 +246,26 @@ function quoteSqlLiteral(raw: string): string {
 /**
  * Builds a lightweight `SELECT * FROM <table> WHERE <joinCol> IN (...)` query
  * to pull linked rows from DB when a related section is paginated.
+ * For Salesforce SOQL, emits unquoted identifiers and an explicit field list
+ * (since SOQL forbids backticks and `SELECT *`).
  */
-export function buildLinkedOverlayQuerySql(target: LinkedOverlayQueryTarget, databaseType?: string, limit = 200): string | null {
+export function buildLinkedOverlayQuerySql(target: LinkedOverlayQueryTarget, databaseType?: string, limit = 200, options?: { queryAll?: boolean }): string | null {
   const uniqueValues = [...new Set(target.values.map((v) => v.trim()).filter(Boolean))].slice(0, 100);
   if (uniqueValues.length === 0 || !target.tableName || !target.joinColName) return null;
+  const inList = uniqueValues.map(quoteSqlLiteral).join(", ");
+
+  if (isSalesforceDatabaseType(databaseType)) {
+    const cleanTable = target.tableName.replace(/[^A-Za-z0-9_]/g, "");
+    const cleanJoinCol = target.joinColName.replace(/[^A-Za-z0-9_.]/g, "");
+    if (!cleanTable || !cleanJoinCol) return null;
+    const cols = (target.selectColumns ?? []).map((c) => c.trim()).filter((c) => /^[A-Za-z_][A-Za-z0-9_.]*$/.test(c));
+    const uniqueCols = [...new Set(cols.length > 0 ? cols : ["Id", cleanJoinCol])];
+    const prefix = options?.queryAll ? "/* dbx:queryAll */ " : "";
+    return `${prefix}SELECT ${uniqueCols.join(", ")} FROM ${cleanTable} WHERE ${cleanJoinCol} IN (${inList}) LIMIT ${Math.min(limit, 2000)}`;
+  }
+
   const tableIdent = target.schema ? `${quoteSqlIdent(target.schema, databaseType)}.${quoteSqlIdent(target.tableName, databaseType)}` : quoteSqlIdent(target.tableName, databaseType);
   const colIdent = quoteSqlIdent(target.joinColName, databaseType);
-  const inList = uniqueValues.map(quoteSqlLiteral).join(", ");
   return `SELECT * FROM ${tableIdent} WHERE ${colIdent} IN (${inList}) LIMIT ${limit}`;
 }
 
@@ -252,6 +316,7 @@ export function collectPaginatedLinkedTargets(session: Pick<TestSheetSession, "s
       schema: dstSec.editability.tableMeta?.schema,
       joinColName,
       values: [keyStr(val)],
+      selectColumns: dstSec.columns.filter((c) => Boolean(c && !c.startsWith("_"))),
     });
   }
   return targets;

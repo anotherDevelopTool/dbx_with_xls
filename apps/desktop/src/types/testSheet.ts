@@ -140,6 +140,16 @@ export interface TestSheetSection {
   totalPages?: number;
   /** True while loading another page for this section. */
   isLoadingPage?: boolean;
+  /** Salesforce QueryLocator nextRecordsUrl cursor for >2000 offset pagination. */
+  nextRecordsUrl?: string;
+  /** Raw column indexes that are read-only in Salesforce (Id, dotted parent columns, updateable=false). */
+  salesforceReadOnlyColumnIndexes?: number[];
+  /** True when this section was auto-split from a Salesforce parent-to-child subquery column. */
+  isSubqueryChild?: boolean;
+  /** Parent section ID when `isSubqueryChild` is true. */
+  parentSectionId?: string;
+  /** Cached Id -> SystemModstamp map for fast Salesforce DB Diff probing. */
+  lastModstampById?: Record<string, string>;
 }
 
 export interface TestSheetExportProgress {
@@ -192,6 +202,8 @@ export interface TestSheetSession {
   linkedAnchor?: TestSheetLinkedAnchorState | null;
   /** When true and `linkedAnchor` is set, non-anchor sections filter to only linked rows. */
   linkFilterOnly?: boolean;
+  /** Salesforce only: when true, queries route to `/queryAll` to include soft-deleted / archived records. */
+  salesforceQueryAll?: boolean;
   /** Live in-place verification result for re-running `sourceSql`. */
   verifyResult?: TestSheetVerifyQueryResult;
   isExporting: boolean;
@@ -227,6 +239,8 @@ export interface TestSheetImportSectionPlan {
   generatedPkEdits?: Record<number, Record<number, CellValue>>;
   /** Auto-generated PK values per workingRowIndex -> colIndex -> value in Full Sync mode. */
   generatedWorkingPkEdits?: Record<number, Record<number, CellValue>>;
+  /** Maps Salesforce insert statements (0-based within this section's statements) to grid rows for server Id backfill. */
+  salesforceInsertTargets?: Array<{ localStmtIndex: number; rowKind: "existing" | "new"; rowIndex: number; idColIndex: number }>;
   validationError?: string;
 }
 

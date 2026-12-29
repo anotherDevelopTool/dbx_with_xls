@@ -15,10 +15,12 @@
 //! transparent token refresh — every request funnels through `api_send` /
 //! `api_get_conditional`, both of which retry once after a refresh on 401.
 
+use flate2::read::GzDecoder;
 use reqwest::{Client as HttpClient, Method, StatusCode, Url};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +43,13 @@ const SALESFORCE_MAX_ROWS_PER_BATCH: usize = 2_000;
 /// Cells larger than this are shipped as a JSON string instead of being
 /// flattened, to keep the grid payload bounded (subqueries, rich text, ...).
 const SALESFORCE_MAX_NESTED_JSON_CHARS: usize = 64 * 1024;
+
+/// Salesforce SObject Collections API accepts up to 200 records per request.
+const SALESFORCE_COLLECTIONS_BATCH_SIZE: usize = 200;
+
+/// Maximum relationship nesting depth flattened into dotted grid columns.
+/// Salesforce SOQL supports up to 5 levels of child-to-parent traversal.
+const SALESFORCE_MAX_FLATTEN_DEPTH: u8 = 6;
 
 #[derive(Clone)]
 pub struct SfClient {
@@ -260,21 +269,45 @@ impl SfClient {
     }
 
     async fn api_send(&self, method: Method, url: &str, body: Option<Value>) -> Result<Value, String> {
+        self.api_send_with_headers(method, url, body, Vec::new()).await
+    }
+
+    async fn api_send_with_headers(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<Value>,
+        extra_headers: Vec<(String, String)>,
+    ) -> Result<Value, String> {
         let method = method.clone();
         let url = url.to_string();
         self.with_refresh_retry(|| {
             let method = method.clone();
             let url = url.clone();
             let body = body.clone();
-            async move { self.api_send_once(method, &url, body).await }
+            let extra_headers = extra_headers.clone();
+            async move { self.api_send_once(method, &url, body, &extra_headers).await }
         })
         .await
     }
 
-    async fn api_send_once(&self, method: Method, url: &str, body: Option<Value>) -> Result<Value, ApiFailure> {
+    async fn api_send_once(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<Value>,
+        extra_headers: &[(String, String)],
+    ) -> Result<Value, ApiFailure> {
         let label = format!("Salesforce {} {}", method, url);
-        let request =
-            self.http.request(method, url).bearer_auth(self.current_token()).header("Accept", "application/json");
+        let mut request = self
+            .http
+            .request(method, url)
+            .bearer_auth(self.current_token())
+            .header("Accept", "application/json")
+            .header("Accept-Encoding", "gzip");
+        for (name, value) in extra_headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
         let request = match body {
             Some(value) => request.json(&value),
             None => request,
@@ -285,8 +318,7 @@ impl SfClient {
         .await
         .map_err(ApiFailure::Other)?;
         let status = response.status();
-        let text = response
-            .text()
+        let text = read_response_text(response)
             .await
             .map_err(|error| ApiFailure::Other(format!("Failed to read Salesforce response: {error}")))?;
         if status == StatusCode::UNAUTHORIZED {
@@ -344,7 +376,12 @@ impl SfClient {
         etag: Option<&str>,
     ) -> Result<Option<(Value, Option<String>)>, ApiFailure> {
         let label = format!("Salesforce GET {url}");
-        let mut request = self.http.get(url).bearer_auth(self.current_token()).header("Accept", "application/json");
+        let mut request = self
+            .http
+            .get(url)
+            .bearer_auth(self.current_token())
+            .header("Accept", "application/json")
+            .header("Accept-Encoding", "gzip");
         if let Some(etag) = etag {
             request = request.header("If-None-Match", etag);
         }
@@ -355,7 +392,7 @@ impl SfClient {
         .map_err(ApiFailure::Other)?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
-            let text = response.text().await.unwrap_or_default();
+            let text = read_response_text(response).await.unwrap_or_default();
             return Err(ApiFailure::Unauthorized(map_salesforce_error(status, &text)));
         }
         if status == StatusCode::NOT_MODIFIED {
@@ -363,8 +400,7 @@ impl SfClient {
         }
         let new_etag =
             response.headers().get(reqwest::header::ETAG).and_then(|value| value.to_str().ok()).map(str::to_string);
-        let text = response
-            .text()
+        let text = read_response_text(response)
             .await
             .map_err(|error| ApiFailure::Other(format!("Failed to read Salesforce response: {error}")))?;
         if !status.is_success() {
@@ -411,9 +447,20 @@ impl SfClient {
             return self.execute_dml(&statement).await;
         }
         let started = Instant::now();
-        let soql = apply_fields_function_limit(soql);
-        let url = format!("{}/query?q={}", self.api_base(), urlencoded(&soql));
-        let value = self.api_get(&url).await?;
+        let (use_query_all, cleaned_soql) = strip_query_all_directive(soql);
+        let cleaned_soql = cleaned_soql.trim().trim_end_matches(';').trim();
+        let soql = apply_fields_function_limit(cleaned_soql);
+        let endpoint = if use_query_all { "queryAll" } else { "query" };
+        let url = format!("{}/{endpoint}?q={}", self.api_base(), urlencoded(&soql));
+        let mut extra_headers = Vec::new();
+        if let Some(requested_max) = max_rows {
+            // Salesforce accepts Sforce-Query-Options batchSize in [200, 2000].
+            // Sending a tight batchSize avoids serializing 2000 rows on the server
+            // when the caller only needs a 100-row Test Sheet page.
+            let batch_size = requested_max.clamp(200, SALESFORCE_MAX_ROWS_PER_BATCH);
+            extra_headers.push(("Sforce-Query-Options".to_string(), format!("batchSize={batch_size}")));
+        }
+        let value = self.api_send_with_headers(Method::GET, &url, None, extra_headers).await?;
         let limit = max_rows.unwrap_or(SALESFORCE_MAX_ROWS_PER_BATCH).max(1);
         Ok(parse_soql_response(value, started.elapsed().as_millis(), limit))
     }
@@ -700,7 +747,7 @@ fn flatten_record(value: &Value, prefix: &str, out: &mut Vec<(String, Value)>, d
         return;
     };
     // A nested query locator / subquery result — keep it as a JSON string.
-    if map.contains_key("records") || depth >= 2 {
+    if map.contains_key("records") || depth >= SALESFORCE_MAX_FLATTEN_DEPTH {
         let encoded = serde_json::to_string(value).unwrap_or_default();
         let cell = if encoded.len() > SALESFORCE_MAX_NESTED_JSON_CHARS {
             let cut = truncate_at_char_boundary(&encoded, SALESFORCE_MAX_NESTED_JSON_CHARS);
@@ -712,15 +759,17 @@ fn flatten_record(value: &Value, prefix: &str, out: &mut Vec<(String, Value)>, d
         return;
     }
     for (key, child) in map {
-        if key == "attributes" && prefix.is_empty() {
+        // Salesforce attaches an `attributes` metadata object (`type`, `url`)
+        // to the root record and to every traversed parent relationship object.
+        if key == "attributes" {
             continue;
         }
         let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
         match child {
-            // Recurse for every object so the rule above decides the shape: a
-            // compound field flattens (BillingAddress.city) while a subquery
-            // locator — or anything already two levels deep — stays one JSON
-            // string cell.
+            // Recurse for every object so the rule above decides the shape:
+            // compound fields (BillingAddress.city) and multi-level parent
+            // relationships (Account.Owner.Name) flatten cleanly, while
+            // subquery locators stay one JSON string cell.
             Value::Object(_) => flatten_record(child, &path, out, depth + 1),
             _ => out.push((path, child.clone())),
         }
@@ -1209,6 +1258,295 @@ impl SfClient {
                 Ok(salesforce_affected_query_result(1, started))
             }
         }
+    }
+
+    /// Execute a batch of `DBX SALESFORCE DML` statements via Salesforce
+    /// Composite SObject Collections API (up to 200 records per HTTP call),
+    /// reporting progress and honoring cancellation between batches.
+    ///
+    /// Returns a `QueryResult` whose `affected_rows` is the total number of
+    /// succeeded operations and whose `rows` carry `[statement_index, op, object, id]`
+    /// for every created record so callers (e.g. Test Sheet Full Sync) can
+    /// backfill newly generated Salesforce Ids into the grid.
+    pub async fn execute_dml_batch<F, C>(
+        &self,
+        statements: &[String],
+        mut on_progress: F,
+        is_cancelled: C,
+    ) -> Result<QueryResult, String>
+    where
+        F: FnMut(usize, usize, u64),
+        C: Fn() -> bool,
+    {
+        let started = Instant::now();
+        let total = statements.len();
+        if total == 0 {
+            return Ok(salesforce_affected_query_result(0, started));
+        }
+
+        // Pre-parse every statement so malformed payloads fail before any write.
+        let mut parsed: Vec<(usize, SfDmlStatement)> = Vec::with_capacity(total);
+        for (idx, raw) in statements.iter().enumerate() {
+            let stmt = parse_salesforce_statement(raw)
+                .map_err(|err| format!("Statement #{}: {err}", idx + 1))?;
+            parsed.push((idx, stmt));
+        }
+
+        let api_base = self.api_base();
+        let mut completed: usize = 0;
+        let mut affected_rows: u64 = 0;
+        let mut created_rows: Vec<Vec<Value>> = Vec::new();
+
+        // Group consecutive same-op statements into chunks of <= 200.
+        let mut cursor = 0;
+        while cursor < parsed.len() {
+            if is_cancelled() {
+                return Err("Salesforce batch execution cancelled by user.".to_string());
+            }
+            let chunk_op = parsed[cursor].1.op;
+            let mut end = cursor + 1;
+            while end < parsed.len()
+                && parsed[end].1.op == chunk_op
+                && (end - cursor) < SALESFORCE_COLLECTIONS_BATCH_SIZE
+            {
+                end += 1;
+            }
+            let chunk = &parsed[cursor..end];
+
+            match chunk_op {
+                SfDmlOp::Insert => {
+                    let url = format!("{api_base}/composite/sobjects");
+                    let records: Vec<Value> = chunk
+                        .iter()
+                        .map(|(_, stmt)| {
+                            let mut obj = stmt.fields.clone().unwrap_or_default();
+                            obj.insert(
+                                "attributes".to_string(),
+                                serde_json::json!({ "type": stmt.object }),
+                            );
+                            Value::Object(obj)
+                        })
+                        .collect();
+                    let payload = serde_json::json!({
+                        "allOrNone": false,
+                        "records": records
+                    });
+                    let response = self
+                        .api_post(&url, payload)
+                        .await
+                        .map_err(|err| format!("Salesforce batch insert failed: {err}"))?;
+                    let results = response
+                        .as_array()
+                        .ok_or_else(|| "Unexpected Salesforce SObject Collections insert response (expected array).".to_string())?;
+                    let mut chunk_errors: Vec<String> = Vec::new();
+                    for (local_idx, (stmt_idx, stmt)) in chunk.iter().enumerate() {
+                        let item = results.get(local_idx);
+                        let success = item.and_then(|v| v.get("success")).and_then(Value::as_bool).unwrap_or(false);
+                        if success {
+                            affected_rows += 1;
+                            let new_id = item.and_then(|v| v.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
+                            created_rows.push(vec![
+                                Value::Number((*stmt_idx as u64).into()),
+                                Value::String("insert".to_string()),
+                                Value::String(stmt.object.clone()),
+                                Value::String(new_id),
+                            ]);
+                        } else {
+                            let detail = format_collection_item_errors(item);
+                            chunk_errors.push(format!("#{} insert {}: {detail}", stmt_idx + 1, stmt.object));
+                        }
+                    }
+                    completed += chunk.len();
+                    on_progress(completed, total, affected_rows);
+                    if !chunk_errors.is_empty() {
+                        return Err(format!(
+                            "Salesforce batch insert reported {} error(s) (succeeded so far: {affected_rows}): {}",
+                            chunk_errors.len(),
+                            chunk_errors.into_iter().take(5).collect::<Vec<_>>().join("; ")
+                        ));
+                    }
+                }
+                SfDmlOp::Update => {
+                    let url = format!("{api_base}/composite/sobjects");
+                    let records: Vec<Value> = chunk
+                        .iter()
+                        .map(|(_, stmt)| {
+                            let mut obj = stmt.fields.clone().unwrap_or_default();
+                            obj.insert(
+                                "attributes".to_string(),
+                                serde_json::json!({ "type": stmt.object }),
+                            );
+                            if let Some(id) = stmt.id.as_ref() {
+                                obj.insert("id".to_string(), Value::String(id.clone()));
+                            }
+                            Value::Object(obj)
+                        })
+                        .collect();
+                    let payload = serde_json::json!({
+                        "allOrNone": false,
+                        "records": records
+                    });
+                    let response = self
+                        .api_patch(&url, payload)
+                        .await
+                        .map_err(|err| format!("Salesforce batch update failed: {err}"))?;
+                    let results = response
+                        .as_array()
+                        .ok_or_else(|| "Unexpected Salesforce SObject Collections update response (expected array).".to_string())?;
+                    let mut chunk_errors: Vec<String> = Vec::new();
+                    for (local_idx, (stmt_idx, stmt)) in chunk.iter().enumerate() {
+                        let item = results.get(local_idx);
+                        let success = item.and_then(|v| v.get("success")).and_then(Value::as_bool).unwrap_or(false);
+                        if success {
+                            affected_rows += 1;
+                        } else {
+                            let detail = format_collection_item_errors(item);
+                            let id = stmt.id.as_deref().unwrap_or("");
+                            chunk_errors.push(format!("#{} update {} ({id}): {detail}", stmt_idx + 1, stmt.object));
+                        }
+                    }
+                    completed += chunk.len();
+                    on_progress(completed, total, affected_rows);
+                    if !chunk_errors.is_empty() {
+                        return Err(format!(
+                            "Salesforce batch update reported {} error(s) (succeeded so far: {affected_rows}): {}",
+                            chunk_errors.len(),
+                            chunk_errors.into_iter().take(5).collect::<Vec<_>>().join("; ")
+                        ));
+                    }
+                }
+                SfDmlOp::Delete => {
+                    let ids: Vec<String> = chunk
+                        .iter()
+                        .filter_map(|(_, stmt)| stmt.id.as_deref().map(urlencoded))
+                        .collect();
+                    let url = format!("{api_base}/composite/sobjects?ids={}&allOrNone=false", ids.join(","));
+                    let response = self
+                        .api_delete(&url)
+                        .await
+                        .map_err(|err| format!("Salesforce batch delete failed: {err}"))?;
+                    let results = response
+                        .as_array()
+                        .ok_or_else(|| "Unexpected Salesforce SObject Collections delete response (expected array).".to_string())?;
+                    let mut chunk_errors: Vec<String> = Vec::new();
+                    for (local_idx, (stmt_idx, stmt)) in chunk.iter().enumerate() {
+                        let item = results.get(local_idx);
+                        let success = item.and_then(|v| v.get("success")).and_then(Value::as_bool).unwrap_or(false);
+                        if success {
+                            affected_rows += 1;
+                        } else {
+                            let detail = format_collection_item_errors(item);
+                            let id = stmt.id.as_deref().unwrap_or("");
+                            chunk_errors.push(format!("#{} delete {} ({id}): {detail}", stmt_idx + 1, stmt.object));
+                        }
+                    }
+                    completed += chunk.len();
+                    on_progress(completed, total, affected_rows);
+                    if !chunk_errors.is_empty() {
+                        return Err(format!(
+                            "Salesforce batch delete reported {} error(s) (succeeded so far: {affected_rows}): {}",
+                            chunk_errors.len(),
+                            chunk_errors.into_iter().take(5).collect::<Vec<_>>().join("; ")
+                        ));
+                    }
+                }
+            }
+
+            cursor = end;
+        }
+
+        if created_rows.is_empty() {
+            Ok(salesforce_affected_query_result(affected_rows, started))
+        } else {
+            Ok(QueryResult {
+                columns: vec![
+                    "statement_index".to_string(),
+                    "op".to_string(),
+                    "object".to_string(),
+                    "id".to_string(),
+                ],
+                column_types: vec![
+                    "int".to_string(),
+                    "string".to_string(),
+                    "string".to_string(),
+                    "string".to_string(),
+                ],
+                deferred_large_value_cells: Vec::new(),
+                column_sortables: vec![false, false, false, false],
+                spatial_columns: Vec::new(),
+                raw_key_cells: Vec::new(),
+                spatial_values: Vec::new(),
+                rows: created_rows,
+                affected_rows,
+                execution_time_ms: started.elapsed().as_millis(),
+                server_execute_time_us: None,
+                query_timings_ms: None,
+                truncated: false,
+                session_id: None,
+                has_more: false,
+                elasticsearch_raw_body: None,
+                messages: Vec::new(),
+            })
+        }
+    }
+}
+
+async fn read_response_text(response: reqwest::Response) -> Result<String, String> {
+    let is_gzip = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("gzip"))
+        .unwrap_or(false);
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    if is_gzip && !bytes.is_empty() {
+        let mut decoder = GzDecoder::new(&bytes[..]);
+        let mut out = String::new();
+        decoder.read_to_string(&mut out).map_err(|e| format!("gzip decode failed: {e}"))?;
+        Ok(out)
+    } else {
+        String::from_utf8(bytes.to_vec()).map_err(|e| format!("invalid UTF-8 response: {e}"))
+    }
+}
+
+/// Detect and strip an inline `/* dbx:queryAll */` directive at the start of a
+/// SOQL query so callers can route to `/queryAll` (including soft-deleted /
+/// archived records) without changing the wire contract.
+fn strip_query_all_directive(soql: &str) -> (bool, &str) {
+    let trimmed = soql.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("/*") {
+        if let Some(end) = rest.find("*/") {
+            let directive = rest[..end].trim();
+            if directive.eq_ignore_ascii_case("dbx:queryAll") || directive.eq_ignore_ascii_case("+ queryAll") {
+                return (true, rest[end + 2..].trim_start());
+            }
+        }
+    }
+    (false, soql)
+}
+
+fn format_collection_item_errors(item: Option<&Value>) -> String {
+    let Some(errors) = item.and_then(|v| v.get("errors")).and_then(Value::as_array) else {
+        return "Salesforce reported success=false without error details.".to_string();
+    };
+    let parts: Vec<String> = errors
+        .iter()
+        .map(|e| {
+            let code = e.get("statusCode").and_then(Value::as_str).unwrap_or("");
+            let msg = e.get("message").and_then(Value::as_str).unwrap_or("");
+            if !code.is_empty() && !msg.is_empty() {
+                format!("{code}: {msg}")
+            } else if !msg.is_empty() {
+                msg.to_string()
+            } else {
+                e.to_string()
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        "Salesforce reported success=false.".to_string()
+    } else {
+        parts.join(" | ")
     }
 }
 
@@ -1729,5 +2067,124 @@ mod tests {
         assert!(starts_with_salesforce_header("  dbx salesforce dml\n{}"));
         assert!(!starts_with_salesforce_header("SELECT Id FROM Account"));
         assert!(!starts_with_salesforce_header(""));
+    }
+
+    #[test]
+    fn parse_soql_response_flattens_multi_level_relationships_without_attributes() {
+        let body = serde_json::json!({
+            "totalSize": 1,
+            "done": true,
+            "records": [{
+                "attributes": {"type": "Contact", "url": "/sobjects/Contact/003x1"},
+                "Id": "003x1",
+                "Account": {
+                    "attributes": {"type": "Account", "url": "/sobjects/Account/001x1"},
+                    "Name": "Acme",
+                    "Owner": {
+                        "attributes": {"type": "User", "url": "/sobjects/User/005x1"},
+                        "Username": "alice@acme.test",
+                        "Profile": {
+                            "attributes": {"type": "Profile"},
+                            "Name": "System Administrator"
+                        }
+                    }
+                }
+            }]
+        });
+        let result = parse_soql_response(body, 5, 100);
+        assert_eq!(
+            result.columns,
+            vec!["Id", "Account.Name", "Account.Owner.Username", "Account.Owner.Profile.Name"]
+        );
+        assert_eq!(result.rows[0][1], serde_json::json!("Acme"));
+        assert_eq!(result.rows[0][2], serde_json::json!("alice@acme.test"));
+        assert_eq!(result.rows[0][3], serde_json::json!("System Administrator"));
+    }
+
+    #[test]
+    fn strip_query_all_directive_detects_and_strips_comment() {
+        let (all, q) = strip_query_all_directive("/* dbx:queryAll */ SELECT Id FROM Account");
+        assert!(all);
+        assert_eq!(q, "SELECT Id FROM Account");
+
+        let (all2, q2) = strip_query_all_directive("  /*+ queryAll */  SELECT Id FROM Contact");
+        assert!(all2);
+        assert_eq!(q2, "SELECT Id FROM Contact");
+
+        let (all3, q3) = strip_query_all_directive("SELECT Id FROM Account");
+        assert!(!all3);
+        assert_eq!(q3, "SELECT Id FROM Account");
+    }
+
+    #[tokio::test]
+    async fn execute_dml_batch_uses_collections_and_returns_created_ids() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+        let post_calls_c = post_calls.clone();
+        let patch_calls_c = patch_calls.clone();
+
+        let app = Router::new().route(
+            "/services/data/v62.0/composite/sobjects",
+            post(move |Json(body): Json<Value>| {
+                let post_calls = post_calls_c.clone();
+                async move {
+                    post_calls.fetch_add(1, Ordering::SeqCst);
+                    let count = body["records"].as_array().map(|a| a.len()).unwrap_or(0);
+                    let items: Vec<Value> = (0..count)
+                        .map(|i| serde_json::json!({ "id": format!("001NEW{i:04}"), "success": true, "errors": [] }))
+                        .collect();
+                    Json(Value::Array(items))
+                }
+            })
+            .patch(move |Json(body): Json<Value>| {
+                let patch_calls = patch_calls_c.clone();
+                async move {
+                    patch_calls.fetch_add(1, Ordering::SeqCst);
+                    let count = body["records"].as_array().map(|a| a.len()).unwrap_or(0);
+                    let items: Vec<Value> = (0..count)
+                        .map(|i| serde_json::json!({ "id": format!("001OLD{i:04}"), "success": true, "errors": [] }))
+                        .collect();
+                    Json(Value::Array(items))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = SfClient::from_config(
+            &format!("http://{addr}"),
+            Some("tok"),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let stmts = vec![
+            "DBX SALESFORCE DML\n{\"op\":\"update\",\"object\":\"Account\",\"id\":\"001OLD0000\",\"fields\":{\"Name\":\"A1\"}}".to_string(),
+            "DBX SALESFORCE DML\n{\"op\":\"insert\",\"object\":\"Account\",\"fields\":{\"Name\":\"New1\"}}".to_string(),
+            "DBX SALESFORCE DML\n{\"op\":\"insert\",\"object\":\"Account\",\"fields\":{\"Name\":\"New2\"}}".to_string(),
+        ];
+
+        let mut progress_events = Vec::new();
+        let res = client
+            .execute_dml_batch(&stmts, |c, t, a| progress_events.push((c, t, a)), || false)
+            .await
+            .unwrap();
+
+        server.abort();
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(res.affected_rows, 3);
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(res.rows[0][0], serde_json::json!(1));
+        assert_eq!(res.rows[0][3], serde_json::json!("001NEW0000"));
+        assert_eq!(res.rows[1][0], serde_json::json!(2));
+        assert_eq!(res.rows[1][3], serde_json::json!("001NEW0001"));
+        assert_eq!(progress_events.last().copied(), Some((3, 3, 3)));
     }
 }

@@ -13,6 +13,7 @@ import { displayCellValue } from "@/lib/dataGrid/cellValue";
 import { sectionChangeCounts, sessionTotalChangeCount, sessionTotalFullSyncCount } from "@/lib/testSheet/testSheetImport";
 import { computeLinkedRowsMap } from "@/lib/testSheet/testSheetRelations";
 import { buildDiffEvidenceHtml, buildDiffEvidenceMarkdown } from "@/lib/testSheet/testSheetDiffExport";
+import { isSalesforceDatabaseType } from "@/lib/testSheet/testSheetSalesforce";
 import TestSheetTableSection from "./TestSheetTableSection.vue";
 import TestSheetDiffSection from "./TestSheetDiffSection.vue";
 import TestSheetChartView from "./TestSheetChartView.vue";
@@ -498,6 +499,19 @@ async function handleReadFromExcelCom() {
                   >
                     <Clock class="h-3.5 w-3.5" />
                     <span>{{ t("testSheet.chartView") }}</span>
+                  </button>
+                  <button
+                    v-if="isSalesforceDatabaseType(session.databaseType)"
+                    type="button"
+                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors"
+                    :class="session.salesforceQueryAll ? 'bg-amber-100/90 text-amber-800 font-medium dark:bg-amber-900/50 dark:text-amber-200' : 'text-foreground hover:bg-muted'"
+                    title="Include soft-deleted and archived Salesforce records (/queryAll)"
+                    :aria-pressed="Boolean(session.salesforceQueryAll)"
+                    :disabled="session.isExporting"
+                    @click="testSheetStore.toggleSalesforceQueryAll(session.id)"
+                  >
+                    <DatabaseZap class="h-3.5 w-3.5" />
+                    <span>queryAll</span>
                   </button>
                 </div>
                 <div class="flex flex-col gap-0.5">

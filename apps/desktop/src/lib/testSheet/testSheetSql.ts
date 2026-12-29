@@ -1,6 +1,7 @@
 import { executableStatementRanges, type SqlTextRange } from "@/lib/sql/sqlStatementRanges";
 import { queryResultNameFromPreamble, queryResultSourceLabel } from "@/lib/sql/queryResultSource";
 import { analyzeQueryDisplayStructure, flattenSimpleDerivedTablesForDisplay } from "@/lib/sql/sqlAnalysis";
+import { isSearchEngineDatabaseType, parseSearchEngineRequest, splitSearchEngineRestStatements } from "@/lib/testSheet/testSheetSearchEngine";
 import type { DatabaseType, QueryResult } from "@/types/database";
 
 export interface TestSheetColumnVisibilityMeta {
@@ -77,6 +78,18 @@ export interface TestSheetStatementItem {
  * section titles (table name or SQL preamble comment) for the Test Sheet view.
  */
 export function extractTestSheetStatements(sql: string, databaseType?: DatabaseType): TestSheetStatementItem[] {
+  if (isSearchEngineDatabaseType(databaseType)) {
+    const restBlocks = splitSearchEngineRestStatements(sql);
+    if (restBlocks && restBlocks.length > 0) {
+      return restBlocks.map((block, index) => ({
+        statementIndex: index,
+        sql: block.sql,
+        from: block.from,
+        to: block.to,
+        title: block.title,
+      }));
+    }
+  }
   const ranges: SqlTextRange[] = executableStatementRanges(sql, databaseType);
   return ranges
     .map((range, index) => ({
@@ -92,6 +105,11 @@ export function extractTestSheetStatements(sql: string, databaseType?: DatabaseT
 export function deriveTestSheetStatementTitle(sql: string, index: number, databaseType?: DatabaseType, result?: Pick<QueryResult, "sourceName" | "sourceLabel">): string {
   if (result?.sourceLabel?.trim()) return result.sourceLabel.trim();
   if (result?.sourceName?.trim()) return result.sourceName.trim();
+
+  if (isSearchEngineDatabaseType(databaseType)) {
+    const parsed = parseSearchEngineRequest(sql);
+    if (parsed.indexName) return parsed.indexName;
+  }
 
   const preambleName = queryResultNameFromPreamble(sql);
   if (preambleName) return preambleName;
