@@ -11,7 +11,7 @@ export interface TestSheetCommitExecutionOptions {
 }
 import type { DataGridSaveStatementOptions } from "@/lib/dataGrid/dataGridSql";
 import { resolveFullSyncRowsWithAutoPrimaryKeys, resolveNewRowsWithAutoPrimaryKeys } from "@/lib/testSheet/testSheetPkGenerator";
-import { isSalesforceDatabaseType } from "@/lib/testSheet/testSheetSalesforce";
+import { isSalesforceDatabaseType, isSalesforceDeleteDmlStatement, isSalesforceTempRef, isValidSalesforceId, substituteTempRefsInDmlStatement, topologicalOrderSalesforceSections, validateSalesforceRequiredInsertFields } from "@/lib/testSheet/testSheetSalesforce";
 import type { ConnectionConfig, DatabaseType } from "@/types/database";
 import type { TestSheetImportPlan, TestSheetImportSectionPlan, TestSheetSection, TestSheetSectionChangeCounts, TestSheetSession } from "@/types/testSheet";
 
@@ -102,11 +102,19 @@ export async function buildTestSheetImportPlan(session: TestSheetSession, ordere
     };
 
     const prepared = await api.prepareDataGridSave(stmtOptions, connection?.driver_profile, TEST_SHEET_BATCH_SIZE);
-    if (prepared.validationError) {
+    let validationError = prepared.validationError;
+    if (isSalesforce && !validationError && resolvedNewRows.length > 0) {
+      const reqCheck = validateSalesforceRequiredInsertFields(section, resolvedNewRows);
+      if (reqCheck.message) {
+        validationError = reqCheck.message;
+      }
+    }
+    if (validationError) {
       hasValidationError = true;
     }
 
-    // Track Salesforce insert statement positions so server-generated Ids backfill into newRows.
+    // Track Salesforce insert statement positions so server-generated Ids backfill into newRows
+    // and resolve any `@tmp:` placeholders referenced by child sections.
     let salesforceInsertTargets: TestSheetImportSectionPlan["salesforceInsertTargets"];
     if (isSalesforce && resolvedNewRows.length > 0) {
       const idColIndex = section.columns.findIndex((c) => c.toLowerCase() === "id");
@@ -116,7 +124,9 @@ export async function buildTestSheetImportPlan(session: TestSheetSession, ordere
         prepared.statements.forEach((stmt, localStmtIndex) => {
           if (stmt.includes('"op":"insert"')) {
             if (newRowCursor < resolvedNewRows.length) {
-              targets.push({ localStmtIndex, rowKind: "new", rowIndex: newRowCursor, idColIndex });
+              const rawId = resolvedNewRows[newRowCursor]?.[idColIndex];
+              const tempRef = isSalesforceTempRef(rawId) ? rawId.trim() : undefined;
+              targets.push({ localStmtIndex, rowKind: "new", rowIndex: newRowCursor, idColIndex, tempRef });
               newRowCursor += 1;
             }
           }
@@ -139,7 +149,7 @@ export async function buildTestSheetImportPlan(session: TestSheetSession, ordere
       executionSchema: prepared.executionSchema,
       generatedPkEdits: generatedCount > 0 ? generatedPkEdits : undefined,
       salesforceInsertTargets,
-      validationError: prepared.validationError,
+      validationError,
     });
   }
 
@@ -322,8 +332,9 @@ export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orde
         const rowKind: "existing" | "new" = i < workingActiveCount ? "existing" : "new";
         const rowIndex = rowKind === "existing" ? workingRowSourceIndexes[i]! : i - workingActiveCount;
         const rawId = idColIndex >= 0 ? row[idColIndex] : null;
-        const hasId = typeof rawId === "string" && rawId.trim().length > 0;
-        if (hasId) {
+        // Only treat valid 15/18-char Salesforce Ids as Updates; empty or `@tmp:` values are Inserts.
+        const hasRealId = isValidSalesforceId(rawId) && !isSalesforceTempRef(rawId);
+        if (hasRealId) {
           const localIdx = updateRows.length;
           updateRows.push(row);
           const colChanges: Array<[number, CellValue]> = [];
@@ -354,7 +365,14 @@ export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orde
         connection?.driver_profile,
         TEST_SHEET_BATCH_SIZE,
       );
-      if (prepared.validationError) {
+      let validationError = prepared.validationError;
+      if (!validationError && insertRows.length > 0) {
+        const reqCheck = validateSalesforceRequiredInsertFields(section, insertRows);
+        if (reqCheck.message) {
+          validationError = reqCheck.message;
+        }
+      }
+      if (validationError) {
         hasValidationError = true;
       }
 
@@ -364,11 +382,14 @@ export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orde
         prepared.statements.forEach((stmt, localStmtIndex) => {
           if (stmt.includes('"op":"insert"') && insertCursor < insertTargetMeta.length) {
             const meta = insertTargetMeta[insertCursor]!;
+            const rawId = insertRows[insertCursor]?.[idColIndex];
+            const tempRef = isSalesforceTempRef(rawId) ? rawId.trim() : undefined;
             salesforceInsertTargets.push({
               localStmtIndex,
               rowKind: meta.rowKind,
               rowIndex: meta.rowIndex,
               idColIndex,
+              tempRef,
             });
             insertCursor += 1;
           }
@@ -392,7 +413,7 @@ export async function buildTestSheetFullSyncPlan(session: TestSheetSession, orde
         keylessGuards: [],
         executionSchema: prepared.executionSchema,
         salesforceInsertTargets: salesforceInsertTargets.length > 0 ? salesforceInsertTargets : undefined,
-        validationError: prepared.validationError,
+        validationError,
       });
       continue;
     }
@@ -497,4 +518,126 @@ export async function executeTestSheetFullSyncPlan(session: TestSheetSession, pl
   } finally {
     unlisten?.();
   }
+}
+
+export interface SalesforceStagedCommitCallbacks {
+  /** Called immediately after a section's Insert/Update stage succeeds so partial progress is preserved. */
+  onStageCommitted: (sectionPlan: TestSheetImportSectionPlan, resolvedTempRefs: ReadonlyMap<string, string>) => void;
+  /** Called after reverse-topological Deletes succeed for a section. */
+  onDeletesCommitted?: (sectionPlan: TestSheetImportSectionPlan) => void;
+}
+
+/**
+ * Executes a Salesforce multi-section plan in topological order:
+ * 1. Parent Inserts/Updates run FIRST (`Account` -> `Opportunity` -> `MemberManagement__c`).
+ * 2. After each stage, returned 18-char Salesforce `Id`s are mapped from `@tmp:...`
+ *    and substituted into downstream child DML statements before executing the next stage.
+ * 3. Deletes run in REVERSE topological order (`MemberManagement__c` -> `Opportunity` -> `Account`).
+ * 4. Calls `onStageCommitted` after every successful stage so partial failures never
+ *    lose already-committed `Id`s or cause duplicate inserts on retry.
+ */
+export async function executeSalesforceStagedImportPlan(session: TestSheetSession, plan: TestSheetImportPlan, callbacks: SalesforceStagedCommitCallbacks, options?: TestSheetCommitExecutionOptions): Promise<{ affectedRows: number; resolvedTempRefs: Map<string, string> }> {
+  if (plan.hasValidationError) {
+    const firstError = plan.sections.find((sec) => sec.validationError)?.validationError;
+    throw new Error(firstError ?? "Salesforce import validation failed.");
+  }
+
+  const sectionById = new Map(session.sections.map((s) => [s.id, s]));
+  const planById = new Map(plan.sections.map((p) => [p.sectionId, p]));
+  const orderedSections = topologicalOrderSalesforceSections(plan.sections.map((p) => sectionById.get(p.sectionId)).filter((s): s is TestSheetSection => Boolean(s)));
+  const orderedPlans = orderedSections.map((s) => planById.get(s.id)).filter((p): p is TestSheetImportSectionPlan => Boolean(p));
+
+  const tempRefToRealId = new Map<string, string>();
+  let totalAffected = 0;
+
+  // Stage 1..N: Inserts & Updates in parent-first topological order.
+  for (const secPlan of orderedPlans) {
+    if (options?.signal?.cancelled) {
+      throw new Error("Transaction cancelled by user.");
+    }
+    const upsertStmts: Array<{ origIdx: number; sql: string }> = [];
+    secPlan.statements.forEach((stmt, idx) => {
+      if (!isSalesforceDeleteDmlStatement(stmt)) {
+        upsertStmts.push({
+          origIdx: idx,
+          sql: substituteTempRefsInDmlStatement(stmt, tempRefToRealId),
+        });
+      }
+    });
+    if (upsertStmts.length === 0) continue;
+
+    const sqlList = upsertStmts.map((item) => item.sql);
+    const unlisten = options?.executionId && options?.onProgress ? await api.onTxProgress(options.executionId, options.onProgress) : undefined;
+    let result;
+    try {
+      result = options?.executionId
+        ? await api.executeInTransaction(session.connectionId, session.database, sqlList, secPlan.executionSchema ?? session.schema, session.catalog, undefined, options.executionId)
+        : await api.executeInTransaction(session.connectionId, session.database, sqlList, secPlan.executionSchema ?? session.schema, session.catalog);
+    } finally {
+      unlisten?.();
+    }
+
+    totalAffected += result?.affected_rows ?? 0;
+
+    // Map returned 18-char Salesforce Ids back onto this stage's targets and `@tmp:` refs.
+    const createdByLocalIdx = new Map<number, string>();
+    for (const row of result?.rows ?? []) {
+      const compactIdx = Number(row[0]);
+      const op = String(row[1] ?? "");
+      const newId = String(row[3] ?? "");
+      if (Number.isFinite(compactIdx) && op === "insert" && newId) {
+        const origIdx = upsertStmts[compactIdx]?.origIdx;
+        if (origIdx !== undefined) {
+          createdByLocalIdx.set(origIdx, newId);
+        }
+      }
+    }
+
+    if (secPlan.salesforceInsertTargets?.length) {
+      for (const target of secPlan.salesforceInsertTargets) {
+        const newId = createdByLocalIdx.get(target.localStmtIndex);
+        if (!newId) continue;
+        if (target.tempRef) {
+          tempRefToRealId.set(target.tempRef, newId);
+        }
+        if (target.rowKind === "existing") {
+          if (!secPlan.generatedWorkingPkEdits) secPlan.generatedWorkingPkEdits = {};
+          if (!secPlan.generatedWorkingPkEdits[target.rowIndex]) secPlan.generatedWorkingPkEdits[target.rowIndex] = {};
+          secPlan.generatedWorkingPkEdits[target.rowIndex]![target.idColIndex] = newId;
+        } else {
+          if (!secPlan.generatedPkEdits) secPlan.generatedPkEdits = {};
+          if (!secPlan.generatedPkEdits[target.rowIndex]) secPlan.generatedPkEdits[target.rowIndex] = {};
+          secPlan.generatedPkEdits[target.rowIndex]![target.idColIndex] = newId;
+        }
+      }
+    }
+
+    callbacks.onStageCommitted(secPlan, tempRefToRealId);
+  }
+
+  // Stage N+1..M: Deletes in child-first reverse topological order (skip in Full Sync mode).
+  if (plan.mode !== "full-sync") {
+    const deleteOrder = [...orderedPlans].reverse();
+    for (const secPlan of deleteOrder) {
+      if (options?.signal?.cancelled) {
+        throw new Error("Transaction cancelled by user.");
+      }
+      const deleteStmts = secPlan.statements.filter((stmt) => isSalesforceDeleteDmlStatement(stmt)).map((stmt) => substituteTempRefsInDmlStatement(stmt, tempRefToRealId));
+      if (deleteStmts.length === 0) continue;
+
+      const unlisten = options?.executionId && options?.onProgress ? await api.onTxProgress(options.executionId, options.onProgress) : undefined;
+      let result;
+      try {
+        result = options?.executionId
+          ? await api.executeInTransaction(session.connectionId, session.database, deleteStmts, secPlan.executionSchema ?? session.schema, session.catalog, undefined, options.executionId)
+          : await api.executeInTransaction(session.connectionId, session.database, deleteStmts, secPlan.executionSchema ?? session.schema, session.catalog);
+      } finally {
+        unlisten?.();
+      }
+      totalAffected += result?.affected_rows ?? 0;
+      callbacks.onDeletesCommitted?.(secPlan);
+    }
+  }
+
+  return { affectedRows: totalAffected, resolvedTempRefs: tempRefToRealId };
 }

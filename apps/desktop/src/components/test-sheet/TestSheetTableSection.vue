@@ -26,6 +26,7 @@ import {
   Eraser,
   Eye,
   EyeOff,
+  GripVertical,
   Highlighter,
   KeyRound,
   Link2,
@@ -63,6 +64,7 @@ import { useSettingsStore } from "@/stores/settingsStore";
 import { useTestSheetStore } from "@/stores/testSheetStore";
 import { parseDataGridClipboard, rememberDataGridClipboardCopy } from "@/lib/dataGrid/dataGridClipboard";
 import { copyToClipboard } from "@/lib/common/clipboard";
+import { formatSalesforceRecordTypeIdDisplay, getSalesforceColumnDropdownOptions, type SalesforceDropdownOption } from "@/lib/testSheet/testSheetSalesforce";
 import { displayCellValue, type CellValue } from "@/lib/dataGrid/cellValue";
 import { createDataGridSortMenuItems, dataGridColumnIsSorted, dataGridSelectedSortMenuValue, type DataGridColumnSortState } from "@/lib/dataGrid/dataGridContextMenu";
 import { reserveDataGridHeaderLine } from "@/lib/dataGrid/dataGridHeaderLayout";
@@ -98,7 +100,25 @@ const props = defineProps<{
   linkedRows?: SectionLinkedRows;
   linkFilterOnly?: boolean;
   isLinkAnchorSection?: boolean;
+  isDragging?: boolean;
+  isDragOver?: boolean;
 }>();
+
+const emit = defineEmits<{
+  (e: "section-drag-start", event: DragEvent): void;
+  (e: "section-drag-over", event: DragEvent): void;
+  (e: "section-drag-leave"): void;
+  (e: "section-drop", event: DragEvent): void;
+  (e: "section-drag-end"): void;
+}>();
+
+const isAutoHeightLinkMode = computed(() => Boolean(props.linkFilterOnly && !props.isLinkAnchorSection));
+const containerHeightStyle = computed(() => {
+  if (isAutoHeightLinkMode.value) {
+    return { height: "auto", maxHeight: "720px" };
+  }
+  return { height: `${props.section.heightPx}px` };
+});
 
 function isExistingRowLinked(rowIndex: number): boolean {
   return Boolean(props.linkedRows?.existing.has(rowIndex));
@@ -143,7 +163,7 @@ const columnSearchQuery = ref("");
 const openSortMenuCol = ref<number | null>(null);
 const editingCell = ref<{ visRow: number; colIndex: number } | null>(null);
 const editText = ref("");
-const editorInputRef = ref<HTMLInputElement | null>(null);
+const editorInputRef = ref<HTMLInputElement | HTMLSelectElement | null>(null);
 const containerRef = ref<HTMLElement | null>(null);
 
 const isDraggingSelection = ref(false);
@@ -204,22 +224,130 @@ const splitContainerRef = ref<HTMLElement | null>(null);
 const paneRefs: Record<"left" | "right", HTMLElement | null> = { left: null, right: null };
 let isSyncingPaneScroll = false;
 
+// --- Row & Column Virtual Scrolling ---
+const VIRTUAL_ROW_HEIGHT = 28;
+const VIRTUAL_ROW_OVERSCAN = 8;
+const VIRTUAL_ROW_THRESHOLD = 40;
+const VIRTUAL_DEFAULT_COL_WIDTH = 150;
+const VIRTUAL_COL_OVERSCAN = 5;
+const VIRTUAL_COL_THRESHOLD = 24;
+
+const paneScrollTop = ref(0);
+const paneScrollLeft = ref(0);
+const paneViewportWidth = ref(1200);
+let scrollRafId: number | null = null;
+
+function syncViewportFromPane(el: HTMLElement | null) {
+  if (!el) return;
+  if (paneScrollTop.value !== el.scrollTop) paneScrollTop.value = el.scrollTop;
+  if (paneScrollLeft.value !== el.scrollLeft) paneScrollLeft.value = el.scrollLeft;
+  if (el.clientWidth > 0 && paneViewportWidth.value !== el.clientWidth) {
+    paneViewportWidth.value = el.clientWidth;
+  }
+}
+
 function setPaneRef(pane: "left" | "right", el: unknown) {
-  paneRefs[pane] = el instanceof HTMLElement ? el : null;
+  const htmlEl = el instanceof HTMLElement ? el : null;
+  paneRefs[pane] = htmlEl;
   containerRef.value = paneRefs[activePane.value] ?? paneRefs.left;
+  if (htmlEl && pane === activePane.value) {
+    syncViewportFromPane(htmlEl);
+  }
 }
 
 function handlePaneScroll(pane: "left" | "right") {
-  if (!isVerticalSplit.value || isSyncingPaneScroll) return;
   const src = paneRefs[pane];
+  if (!src) return;
+  if (scrollRafId === null) {
+    scrollRafId = requestAnimationFrame(() => {
+      scrollRafId = null;
+      const activeEl = paneRefs[activePane.value] ?? src;
+      syncViewportFromPane(activeEl);
+    });
+  }
+  if (!isVerticalSplit.value || isSyncingPaneScroll) return;
   const other = paneRefs[pane === "left" ? "right" : "left"];
-  if (!src || !other || other.scrollTop === src.scrollTop) return;
+  if (!other || other.scrollTop === src.scrollTop) return;
   isSyncingPaneScroll = true;
   other.scrollTop = src.scrollTop;
   requestAnimationFrame(() => {
     isSyncingPaneScroll = false;
   });
 }
+
+const virtualColMetrics = computed(() => {
+  const cols = visibleColumns.value;
+  const widths: number[] = [];
+  const offsets: number[] = [];
+  let acc = 0;
+  for (let i = 0; i < cols.length; i += 1) {
+    offsets.push(acc);
+    const w = props.section.columnWidths?.[cols[i]!.index] || VIRTUAL_DEFAULT_COL_WIDTH;
+    widths.push(w);
+    acc += w;
+  }
+  return { widths, offsets, totalWidth: acc };
+});
+
+const virtualColWindow = computed(() => {
+  const cols = visibleColumns.value;
+  if (cols.length <= VIRTUAL_COL_THRESHOLD) {
+    return {
+      items: cols.map((col, visCol) => ({ col, visCol })),
+      leftSpacerPx: 0,
+      rightSpacerPx: 0,
+    };
+  }
+  const { widths, offsets, totalWidth } = virtualColMetrics.value;
+  const viewStart = Math.max(0, paneScrollLeft.value);
+  const viewEnd = viewStart + Math.max(300, paneViewportWidth.value);
+
+  let start = 0;
+  while (start < cols.length && offsets[start]! + widths[start]! < viewStart) {
+    start += 1;
+  }
+  let end = start;
+  while (end < cols.length && offsets[end]! < viewEnd) {
+    end += 1;
+  }
+  start = Math.max(0, start - VIRTUAL_COL_OVERSCAN);
+  end = Math.min(cols.length, end + VIRTUAL_COL_OVERSCAN);
+
+  const items: Array<{ col: (typeof cols)[number]; visCol: number }> = [];
+  for (let i = start; i < end; i += 1) {
+    items.push({ col: cols[i]!, visCol: i });
+  }
+  const leftSpacerPx = offsets[start] ?? 0;
+  const lastEndPx = end < cols.length ? (offsets[end] ?? totalWidth) : totalWidth;
+  const rightSpacerPx = Math.max(0, totalWidth - lastEndPx);
+  return { items, leftSpacerPx, rightSpacerPx };
+});
+
+const virtualWorkingRowWindow = computed(() => {
+  const order = displayedWorkingRowOrder.value;
+  if ((props.linkFilterOnly && !props.isLinkAnchorSection) || order.length <= VIRTUAL_ROW_THRESHOLD) {
+    return {
+      items: order.map((rowIndex, visRow) => ({ rowIndex, visRow })),
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+    };
+  }
+  const viewH = Math.max(160, props.section.heightPx || 320);
+  const rawStart = Math.floor(paneScrollTop.value / VIRTUAL_ROW_HEIGHT);
+  const rawEnd = Math.ceil((paneScrollTop.value + viewH) / VIRTUAL_ROW_HEIGHT);
+  const start = Math.max(0, rawStart - VIRTUAL_ROW_OVERSCAN);
+  const end = Math.min(order.length, rawEnd + VIRTUAL_ROW_OVERSCAN);
+
+  const items: Array<{ rowIndex: number; visRow: number }> = [];
+  for (let i = start; i < end; i += 1) {
+    items.push({ rowIndex: order[i]!, visRow: i });
+  }
+  return {
+    items,
+    topSpacerPx: start * VIRTUAL_ROW_HEIGHT,
+    bottomSpacerPx: Math.max(0, (order.length - end) * VIRTUAL_ROW_HEIGHT),
+  };
+});
 
 function toggleVerticalSplit() {
   isVerticalSplit.value = !isVerticalSplit.value;
@@ -705,8 +833,25 @@ function buildCellTimeVisual(colIndex: number, value: CellValue, readRowCell: (c
   return { ratioPercent, barColorClass, deltaText, deltaClass, tooltip, elapsedFillPercent, elapsedFillClass, elapsedEdgeClass, elapsedIsNegative };
 }
 
+const existingTimeVisualMap = computed(() => {
+  const map = new Map<string, CellTimeVisual>();
+  if (session.value?.showRelativeTimeHints !== true) return map;
+  const visCols = visibleColumns.value;
+  for (let rowIndex = 0; rowIndex < props.section.workingRows.length; rowIndex += 1) {
+    for (let i = 0; i < visCols.length; i += 1) {
+      const colIndex = visCols[i]!.index;
+      const vis = buildCellTimeVisual(colIndex, existingCellValue(rowIndex, colIndex), (c) => existingCellValue(rowIndex, c));
+      if (vis) {
+        map.set(`${rowIndex}:${colIndex}`, vis);
+      }
+    }
+  }
+  return map;
+});
+
 function getExistingCellTimeVisual(rowIndex: number, colIndex: number): CellTimeVisual | null {
-  return buildCellTimeVisual(colIndex, existingCellValue(rowIndex, colIndex), (c) => existingCellValue(rowIndex, c));
+  if (existingTimeVisualMap.value.size === 0) return null;
+  return existingTimeVisualMap.value.get(`${rowIndex}:${colIndex}`) ?? null;
 }
 
 function getNewCellTimeVisual(newRow: CellValue[], colIndex: number): CellTimeVisual | null {
@@ -743,7 +888,24 @@ function getCellStatusIcon(value: CellValue, colIndex: number): { component: typ
   return { component: STATUS_ICON_COMPONENTS[meta.kind], colorClass: meta.colorClass };
 }
 
+const dropdownOptionsByColIndex = computed(() => {
+  const map = new Map<number, SalesforceDropdownOption[]>();
+  for (let i = 0; i < props.section.columns.length; i += 1) {
+    const opts = getSalesforceColumnDropdownOptions(props.section, i);
+    if (opts && opts.length > 0) {
+      map.set(i, opts);
+    }
+  }
+  return map;
+});
+
+function getColumnDropdownOptions(colIndex: number): SalesforceDropdownOption[] | null {
+  return dropdownOptionsByColIndex.value.get(colIndex) ?? null;
+}
+
 function formatCellDisplay(value: CellValue, colIndex?: number): string {
+  const rtDisplay = formatSalesforceRecordTypeIdDisplay(props.section, colIndex, value);
+  if (rtDisplay) return rtDisplay;
   if (session.value?.showCodeCommentLabels !== true) {
     return formatCodeCellDisplay(value, undefined);
   }
@@ -975,9 +1137,19 @@ function startInlineEdit(visRow: number, visCol: number, seedText?: string) {
   editText.value = seedText !== undefined ? seedText : toEditorString(current);
   void nextTick(() => {
     const el = Array.isArray(editorInputRef.value) ? editorInputRef.value[0] : editorInputRef.value;
-    if (el) {
-      el.focus();
-      if (seedText === undefined) el.select();
+    if (!el) return;
+    el.focus();
+    if (el instanceof HTMLSelectElement) {
+      // Open native dropdown popup immediately when editing starts via double-click / Enter.
+      if (typeof (el as HTMLSelectElement & { showPicker?: () => void }).showPicker === "function") {
+        try {
+          (el as HTMLSelectElement & { showPicker: () => void }).showPicker();
+        } catch {
+          // Browsers may block showPicker without a direct user gesture; focus still works.
+        }
+      }
+    } else if (seedText === undefined && typeof el.select === "function") {
+      el.select();
     }
   });
 }
@@ -1001,6 +1173,36 @@ function cancelInlineEdit() {
   containerRef.value?.focus({ preventScroll: true });
 }
 
+function scrollFocusedCellIntoView(visRow: number, visCol: number) {
+  const root = containerRef.value;
+  if (!root) return;
+  const selector = `[data-vis-row="${visRow}"][data-vis-col="${visCol}"]`;
+  const candidates = root.querySelectorAll<HTMLElement>(selector);
+  const target = candidates.length > 1 ? (candidates[activePane.value === "right" ? candidates.length - 1 : 0] ?? candidates[0]) : candidates[0];
+  if (target) {
+    target.scrollIntoView({ block: "nearest", inline: "nearest" });
+    syncViewportFromPane(root);
+    return;
+  }
+  // Fallback when target cell is currently outside the virtual scroll window.
+  const { offsets, widths } = virtualColMetrics.value;
+  const targetTop = visRow * VIRTUAL_ROW_HEIGHT;
+  const targetBottom = targetTop + VIRTUAL_ROW_HEIGHT;
+  if (targetTop < root.scrollTop) {
+    root.scrollTop = targetTop;
+  } else if (targetBottom > root.scrollTop + root.clientHeight) {
+    root.scrollTop = Math.max(0, targetBottom - root.clientHeight + 48);
+  }
+  const colLeft = offsets[visCol] ?? 0;
+  const colRight = colLeft + (widths[visCol] ?? VIRTUAL_DEFAULT_COL_WIDTH);
+  if (colLeft < root.scrollLeft) {
+    root.scrollLeft = colLeft;
+  } else if (colRight > root.scrollLeft + root.clientWidth) {
+    root.scrollLeft = Math.max(0, colRight - root.clientWidth + 48);
+  }
+  syncViewportFromPane(root);
+}
+
 function moveSelection(deltaRow: number, deltaCol: number, extendRange = false) {
   const sel = currentSelection.value;
   if (!sel || visibleColumns.value.length === 0 || totalVisualRows.value === 0) return;
@@ -1011,6 +1213,7 @@ function moveSelection(deltaRow: number, deltaCol: number, extendRange = false) 
   } else {
     setRange(nextRow, nextCol, nextRow, nextCol);
   }
+  void nextTick(() => scrollFocusedCellIntoView(nextRow, nextCol));
 }
 
 function copySelectionToClipboard() {
@@ -1587,11 +1790,28 @@ function startResizeHeight(startEvent: PointerEvent) {
 </script>
 
 <template>
-  <section :id="`test-sheet-section-${section.id}`" class="rounded-lg border border-slate-300/90 bg-background shadow-[0_3px_10px_rgba(15,23,42,0.08)] dark:border-slate-700/85 dark:shadow-[0_3px_12px_rgba(0,0,0,0.45)] overflow-hidden">
+  <section
+    :id="`test-sheet-section-${section.id}`"
+    class="rounded-lg border border-slate-300/90 bg-background shadow-[0_3px_10px_rgba(15,23,42,0.08)] dark:border-slate-700/85 dark:shadow-[0_3px_12px_rgba(0,0,0,0.45)] overflow-hidden transition-all"
+    :class="[isDragging ? 'opacity-50' : '', isDragOver ? 'ring-2 ring-primary/70 border-primary/70' : '']"
+    @dragover="emit('section-drag-over', $event)"
+    @dragleave="emit('section-drag-leave')"
+    @drop="emit('section-drop', $event)"
+  >
     <div
       class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/80 bg-slate-100/95 px-3 py-2 text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_1px_2px_rgba(15,23,42,0.05)] dark:border-slate-700 dark:bg-slate-800/85 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_1px_2px_rgba(0,0,0,0.25)]"
     >
       <div class="flex min-w-0 items-center gap-2">
+        <button
+          type="button"
+          draggable="true"
+          class="inline-flex h-5 w-4 shrink-0 cursor-grab items-center justify-center rounded text-muted-foreground/70 hover:bg-muted hover:text-foreground active:cursor-grabbing"
+          title="Drag to reorder"
+          @dragstart="emit('section-drag-start', $event)"
+          @dragend="emit('section-drag-end')"
+        >
+          <GripVertical class="h-3.5 w-3.5" />
+        </button>
         <button
           type="button"
           class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-muted text-muted-foreground"
@@ -1768,14 +1988,17 @@ function startResizeHeight(startEvent: PointerEvent) {
         {{ t("testSheet.noTabularColumns") }}
       </div>
       <div v-else>
-        <div ref="splitContainerRef" class="flex min-w-0 overflow-hidden" :style="{ height: `${section.heightPx}px` }">
+        <div ref="splitContainerRef" class="flex min-w-0 overflow-hidden" :style="containerHeightStyle">
           <template v-for="(pane, paneIdx) in activePanes" :key="pane">
             <div
               :ref="(el) => setPaneRef(pane, el)"
               tabindex="0"
-              class="relative h-full min-w-0 overflow-auto outline-none select-none"
+              class="relative h-full min-w-0 overflow-auto outline-none select-none [contain:layout_style_paint] [will-change:scroll-position]"
               :class="isVerticalSplit && pane === 'left' ? 'shrink-0' : 'flex-1'"
-              :style="isVerticalSplit && pane === 'left' ? { width: `${splitRatio * 100}%` } : undefined"
+              :style="{
+                ...(isVerticalSplit && pane === 'left' ? { width: `${splitRatio * 100}%` } : {}),
+                ...(isAutoHeightLinkMode ? { maxHeight: '720px' } : {}),
+              }"
               @pointerdown="
                 activePane = pane;
                 containerRef = paneRefs[pane];
@@ -1795,7 +2018,8 @@ function startResizeHeight(startEvent: PointerEvent) {
                     >
                       #
                     </th>
-                    <th v-for="(col, visCol) in visibleColumns" :key="col.index" class="relative min-w-[120px] max-w-[320px] border-r p-0 align-top text-left font-medium text-foreground" :style="getColumnWidthStyle(col.index)">
+                    <th v-if="virtualColWindow.leftSpacerPx > 0" :style="{ width: `${virtualColWindow.leftSpacerPx}px`, minWidth: `${virtualColWindow.leftSpacerPx}px` }" class="p-0 border-0" />
+                    <th v-for="{ col, visCol } in virtualColWindow.items" :key="col.index" class="relative min-w-[120px] max-w-[320px] border-r p-0 align-top text-left font-medium text-foreground" :style="getColumnWidthStyle(col.index)">
                       <DataGridColumnHeader
                         class="w-full !border-r-0 cursor-pointer"
                         :name="col.name"
@@ -1871,14 +2095,18 @@ function startResizeHeight(startEvent: PointerEvent) {
                         </template>
                       </DataGridColumnHeader>
                     </th>
+                    <th v-if="virtualColWindow.rightSpacerPx > 0" :style="{ width: `${virtualColWindow.rightSpacerPx}px`, minWidth: `${virtualColWindow.rightSpacerPx}px` }" class="p-0 border-0" />
                   </tr>
                 </thead>
                 <tbody>
+                  <tr v-if="virtualWorkingRowWindow.topSpacerPx > 0" aria-hidden="true">
+                    <td :colspan="virtualColWindow.items.length + (pane === 'left' ? 1 : 0) + (virtualColWindow.leftSpacerPx > 0 ? 1 : 0) + (virtualColWindow.rightSpacerPx > 0 ? 1 : 0)" :style="{ height: `${virtualWorkingRowWindow.topSpacerPx}px` }" class="p-0 border-0" />
+                  </tr>
                   <tr
-                    v-for="(rowIndex, visRow) in displayedWorkingRowOrder"
+                    v-for="{ rowIndex, visRow } in virtualWorkingRowWindow.items"
                     v-show="shouldShowExistingRow(rowIndex)"
                     :key="`row-${rowIndex}`"
-                    class="border-b transition-colors hover:bg-muted/20"
+                    class="border-b hover:bg-muted/20"
                     :class="[
                       deletedSet.has(rowIndex) ? 'bg-red-500/10 text-red-700/80 dark:text-red-300/80 line-through' : '',
                       isExistingRowLinked(rowIndex)
@@ -1903,9 +2131,12 @@ function startResizeHeight(startEvent: PointerEvent) {
                       <span v-if="deletedSet.has(rowIndex)">-</span>
                       <span v-else>{{ visRow + 1 }}</span>
                     </td>
+                    <td v-if="virtualColWindow.leftSpacerPx > 0" class="p-0 border-0" />
                     <td
-                      v-for="(col, visCol) in visibleColumns"
+                      v-for="{ col, visCol } in virtualColWindow.items"
                       :key="col.index"
+                      :data-vis-row="visRow"
+                      :data-vis-col="visCol"
                       class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell"
                       :class="[
                         isFocusCell(visRow, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(visRow, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '',
@@ -1925,11 +2156,37 @@ function startResizeHeight(startEvent: PointerEvent) {
                       @contextmenu="openCellContextMenu($event, visRow, visCol)"
                     >
                       <span v-if="isCellDirty(rowIndex, col.index)" class="pointer-events-none absolute top-0 right-0 h-0 w-0 border-t-[6px] border-l-[6px] border-t-amber-500 border-l-transparent" />
-                      <input v-if="isCellEditing(visRow, col.index) && activePane === pane" ref="editorInputRef" v-model="editText" type="text" class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs" @blur="commitInlineEdit" />
+                      <select
+                        v-if="isCellEditing(visRow, col.index) && activePane === pane && getColumnDropdownOptions(col.index)"
+                        ref="editorInputRef"
+                        v-model="editText"
+                        class="relative z-30 h-5 w-full bg-background px-1 font-mono text-[11px] text-foreground outline-none border border-primary rounded-xs"
+                        @pointerdown.stop
+                        @mousedown.stop
+                        @click.stop
+                        @dblclick.stop
+                        @change="commitInlineEdit"
+                        @blur="commitInlineEdit"
+                      >
+                        <option value=""></option>
+                        <option v-for="opt in getColumnDropdownOptions(col.index)!" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                      </select>
+                      <input
+                        v-else-if="isCellEditing(visRow, col.index) && activePane === pane"
+                        ref="editorInputRef"
+                        v-model="editText"
+                        type="text"
+                        class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs"
+                        @pointerdown.stop
+                        @mousedown.stop
+                        @click.stop
+                        @dblclick.stop
+                        @blur="commitInlineEdit"
+                      />
                       <template v-else>
                         <div
                           v-if="getExistingCellTimeVisual(rowIndex, col.index)?.elapsedFillPercent"
-                          class="pointer-events-none absolute inset-y-0 transition-all"
+                          class="pointer-events-none absolute inset-y-0"
                           :class="[getExistingCellTimeVisual(rowIndex, col.index)!.elapsedFillClass, getExistingCellTimeVisual(rowIndex, col.index)!.elapsedIsNegative ? 'right-0' : 'left-0']"
                           :style="{ width: `${getExistingCellTimeVisual(rowIndex, col.index)!.elapsedFillPercent}%` }"
                         >
@@ -1954,6 +2211,10 @@ function startResizeHeight(startEvent: PointerEvent) {
                       </template>
                       <div v-if="isFillHandleCell(visRow, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
                     </td>
+                    <td v-if="virtualColWindow.rightSpacerPx > 0" class="p-0 border-0" />
+                  </tr>
+                  <tr v-if="virtualWorkingRowWindow.bottomSpacerPx > 0" aria-hidden="true">
+                    <td :colspan="virtualColWindow.items.length + (pane === 'left' ? 1 : 0) + (virtualColWindow.leftSpacerPx > 0 ? 1 : 0) + (virtualColWindow.rightSpacerPx > 0 ? 1 : 0)" :style="{ height: `${virtualWorkingRowWindow.bottomSpacerPx}px` }" class="p-0 border-0" />
                   </tr>
 
                   <tr
@@ -1984,9 +2245,12 @@ function startResizeHeight(startEvent: PointerEvent) {
                         </button>
                       </div>
                     </td>
+                    <td v-if="virtualColWindow.leftSpacerPx > 0" class="p-0 border-0" />
                     <td
-                      v-for="(col, visCol) in visibleColumns"
+                      v-for="{ col, visCol } in virtualColWindow.items"
                       :key="col.index"
+                      :data-vis-row="section.workingRows.length + newIdx"
+                      :data-vis-col="visCol"
                       class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell"
                       :class="[
                         isFocusCell(section.workingRows.length + newIdx, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(section.workingRows.length + newIdx, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '',
@@ -1999,18 +2263,37 @@ function startResizeHeight(startEvent: PointerEvent) {
                       @dblclick="startInlineEdit(section.workingRows.length + newIdx, visCol)"
                       @contextmenu="openCellContextMenu($event, section.workingRows.length + newIdx, visCol)"
                     >
+                      <select
+                        v-if="isCellEditing(section.workingRows.length + newIdx, col.index) && activePane === pane && getColumnDropdownOptions(col.index)"
+                        ref="editorInputRef"
+                        v-model="editText"
+                        class="relative z-30 h-5 w-full bg-background px-1 font-mono text-[11px] text-foreground outline-none border border-primary rounded-xs"
+                        @pointerdown.stop
+                        @mousedown.stop
+                        @click.stop
+                        @dblclick.stop
+                        @change="commitInlineEdit"
+                        @blur="commitInlineEdit"
+                      >
+                        <option value=""></option>
+                        <option v-for="opt in getColumnDropdownOptions(col.index)!" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                      </select>
                       <input
-                        v-if="isCellEditing(section.workingRows.length + newIdx, col.index) && activePane === pane"
+                        v-else-if="isCellEditing(section.workingRows.length + newIdx, col.index) && activePane === pane"
                         ref="editorInputRef"
                         v-model="editText"
                         type="text"
                         class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs"
+                        @pointerdown.stop
+                        @mousedown.stop
+                        @click.stop
+                        @dblclick.stop
                         @blur="commitInlineEdit"
                       />
                       <template v-else>
                         <div
                           v-if="getNewCellTimeVisual(newRow, col.index)?.elapsedFillPercent"
-                          class="pointer-events-none absolute inset-y-0 transition-all"
+                          class="pointer-events-none absolute inset-y-0"
                           :class="[getNewCellTimeVisual(newRow, col.index)!.elapsedFillClass, getNewCellTimeVisual(newRow, col.index)!.elapsedIsNegative ? 'right-0' : 'left-0']"
                           :style="{ width: `${getNewCellTimeVisual(newRow, col.index)!.elapsedFillPercent}%` }"
                         >
@@ -2019,7 +2302,11 @@ function startResizeHeight(startEvent: PointerEvent) {
                         <div class="relative z-[1] flex items-center justify-between gap-1.5">
                           <span class="flex min-w-0 items-center gap-1">
                             <component :is="getCellStatusIcon(newRow[col.index] ?? null, col.index)!.component" v-if="getCellStatusIcon(newRow[col.index] ?? null, col.index)" :class="['h-3.5 w-3.5 shrink-0', getCellStatusIcon(newRow[col.index] ?? null, col.index)!.colorClass]" />
-                            <span class="truncate">{{ formatCellDisplay(newRow[col.index] ?? null, col.index) }}</span>
+                            <span v-if="typeof newRow[col.index] === 'string' && String(newRow[col.index]).startsWith('@tmp:')" class="rounded bg-sky-500/15 px-1 py-0 text-[11px] font-medium text-sky-700 dark:bg-sky-400/20 dark:text-sky-200 truncate">
+                              {{ newRow[col.index] }}
+                            </span>
+                            <span v-else-if="(newRow[col.index] ?? null) === null && section.salesforceReadOnlyColumnIndexes?.includes(col.index) && col.name.toLowerCase() === 'id'" class="text-muted-foreground/70 italic text-[11px]"> (Auto) </span>
+                            <span v-else class="truncate">{{ formatCellDisplay(newRow[col.index] ?? null, col.index) }}</span>
                           </span>
                           <span v-if="getNewCellTimeVisual(newRow, col.index)?.deltaText" class="shrink-0 rounded px-1 py-0 text-[9px] font-sans font-semibold leading-3.5 tabular-nums" :class="getNewCellTimeVisual(newRow, col.index)!.deltaClass">
                             {{ getNewCellTimeVisual(newRow, col.index)!.deltaText }}
@@ -2031,6 +2318,7 @@ function startResizeHeight(startEvent: PointerEvent) {
                       </template>
                       <div v-if="isFillHandleCell(section.workingRows.length + newIdx, visCol)" class="absolute right-0 bottom-0 z-20 h-2 w-2 cursor-crosshair bg-primary ring-1 ring-background" :title="t('testSheet.fillHandleHint')" @pointerdown="startFillHandleDrag" />
                     </td>
+                    <td v-if="virtualColWindow.rightSpacerPx > 0" class="p-0 border-0" />
                   </tr>
 
                   <!-- On-demand cross-page linked rows fetched from DB -->
@@ -2061,9 +2349,12 @@ function startResizeHeight(startEvent: PointerEvent) {
                     >
                       *
                     </td>
+                    <td v-if="virtualColWindow.leftSpacerPx > 0" class="p-0 border-0" />
                     <td
-                      v-for="(col, visCol) in visibleColumns"
+                      v-for="{ col, visCol } in virtualColWindow.items"
                       :key="col.index"
+                      :data-vis-row="blankRowVisIndex"
+                      :data-vis-col="visCol"
                       class="relative max-w-[320px] border-r px-2.5 py-1 font-mono text-[12px] whitespace-nowrap overflow-hidden text-ellipsis cursor-cell text-foreground"
                       :class="[isFocusCell(blankRowVisIndex, visCol) ? 'ring-2 ring-inset ring-primary bg-primary/10' : isSelectedCell(blankRowVisIndex, visCol) ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '']"
                       :style="getColumnWidthStyle(col.index)"
@@ -2073,16 +2364,36 @@ function startResizeHeight(startEvent: PointerEvent) {
                       @dblclick="startInlineEdit(blankRowVisIndex, visCol)"
                       @contextmenu="openCellContextMenu($event, blankRowVisIndex, visCol)"
                     >
+                      <select
+                        v-if="isCellEditing(blankRowVisIndex, col.index) && activePane === pane && getColumnDropdownOptions(col.index)"
+                        ref="editorInputRef"
+                        v-model="editText"
+                        class="relative z-30 h-5 w-full bg-background px-1 font-mono text-[11px] text-foreground outline-none border border-primary rounded-xs"
+                        @pointerdown.stop
+                        @mousedown.stop
+                        @click.stop
+                        @dblclick.stop
+                        @change="commitInlineEdit"
+                        @blur="commitInlineEdit"
+                      >
+                        <option value=""></option>
+                        <option v-for="opt in getColumnDropdownOptions(col.index)!" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                      </select>
                       <input
-                        v-if="isCellEditing(blankRowVisIndex, col.index) && activePane === pane"
+                        v-else-if="isCellEditing(blankRowVisIndex, col.index) && activePane === pane"
                         ref="editorInputRef"
                         v-model="editText"
                         type="text"
                         class="h-5 w-full bg-background px-1 font-mono text-[12px] text-foreground outline-none border border-primary rounded-xs"
+                        @pointerdown.stop
+                        @mousedown.stop
+                        @click.stop
+                        @dblclick.stop
                         @blur="commitInlineEdit"
                       />
                       <span v-else class="inline-block min-h-[1em]">&nbsp;</span>
                     </td>
+                    <td v-if="virtualColWindow.rightSpacerPx > 0" class="p-0 border-0" />
                   </tr>
                 </tbody>
               </table>

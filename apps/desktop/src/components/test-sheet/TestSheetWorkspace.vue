@@ -185,6 +185,49 @@ function scrollToSection(sectionId: string) {
   el?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
+const draggingSectionId = ref<string | null>(null);
+const dragOverSectionId = ref<string | null>(null);
+
+function handleSectionDragStart(sectionId: string, event: DragEvent) {
+  draggingSectionId.value = sectionId;
+  dragOverSectionId.value = sectionId;
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", sectionId);
+  }
+}
+
+function handleSectionDragOver(sectionId: string, event: DragEvent) {
+  if (!draggingSectionId.value) return;
+  event.preventDefault();
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = "move";
+  }
+  if (dragOverSectionId.value !== sectionId) {
+    dragOverSectionId.value = sectionId;
+  }
+}
+
+function handleSectionDragLeave(sectionId: string) {
+  if (dragOverSectionId.value === sectionId) {
+    dragOverSectionId.value = null;
+  }
+}
+
+function handleSectionDrop(targetSectionId: string, event: DragEvent) {
+  event.preventDefault();
+  const fromId = draggingSectionId.value ?? event.dataTransfer?.getData("text/plain") ?? null;
+  draggingSectionId.value = null;
+  dragOverSectionId.value = null;
+  if (!session.value || !fromId || fromId === targetSectionId) return;
+  testSheetStore.reorderSections(session.value.id, fromId, targetSectionId);
+}
+
+function handleSectionDragEnd() {
+  draggingSectionId.value = null;
+  dragOverSectionId.value = null;
+}
+
 async function jumpToSheetSection(sectionId: string) {
   if (!session.value) return;
   testSheetStore.setViewMode(session.value.id, "sheet");
@@ -312,7 +355,20 @@ async function handleReadFromExcelCom() {
             </div>
 
             <div class="flex flex-wrap items-center gap-1">
-              <button v-for="sec in session.sections" :key="sec.id" type="button" class="inline-flex items-center gap-1 rounded border bg-background px-2 py-0.5 text-[11px] hover:bg-muted transition-colors" @click="scrollToSection(sec.id)">
+              <button
+                v-for="sec in session.sections"
+                :key="sec.id"
+                type="button"
+                draggable="true"
+                class="inline-flex cursor-grab items-center gap-1 rounded border bg-background px-2 py-0.5 text-[11px] hover:bg-muted active:cursor-grabbing transition-all"
+                :class="[draggingSectionId === sec.id ? 'opacity-45' : '', dragOverSectionId === sec.id && draggingSectionId && draggingSectionId !== sec.id ? 'ring-2 ring-primary/70 border-primary/70 bg-primary/10' : '']"
+                @click="scrollToSection(sec.id)"
+                @dragstart="handleSectionDragStart(sec.id, $event)"
+                @dragover="handleSectionDragOver(sec.id, $event)"
+                @dragleave="handleSectionDragLeave(sec.id)"
+                @drop="handleSectionDrop(sec.id, $event)"
+                @dragend="handleSectionDragEnd"
+              >
                 <span class="font-mono text-muted-foreground">#{{ sec.statementIndex + 1 }}</span>
                 <span class="font-medium">{{ sec.title }}</span>
                 <span v-if="sectionChangeCounts(sec).total > 0" class="rounded bg-amber-500/20 px-1 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
@@ -657,6 +713,13 @@ async function handleReadFromExcelCom() {
             :linked-rows="linkedRowsMap[sec.id]"
             :link-filter-only="Boolean(session.linkFilterOnly && session.linkedAnchor)"
             :is-link-anchor-section="session.linkedAnchor?.sectionId === sec.id"
+            :is-dragging="draggingSectionId === sec.id"
+            :is-drag-over="dragOverSectionId === sec.id && Boolean(draggingSectionId) && draggingSectionId !== sec.id"
+            @section-drag-start="handleSectionDragStart(sec.id, $event)"
+            @section-drag-over="handleSectionDragOver(sec.id, $event)"
+            @section-drag-leave="handleSectionDragLeave(sec.id)"
+            @section-drop="handleSectionDrop(sec.id, $event)"
+            @section-drag-end="handleSectionDragEnd"
           />
         </template>
 

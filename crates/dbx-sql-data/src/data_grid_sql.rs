@@ -1991,8 +1991,11 @@ fn validate_data_grid_save(options: &DataGridSaveStatementOptions) -> Option<Str
     if let Some(error) = validate_opaque_aggregate_state_write(options) {
         return Some(error);
     }
-    if let Some(error) = validate_salesforce_id_column(options) {
-        return Some(error);
+    if options.database_type == Some(DatabaseType::Salesforce) {
+        // Salesforce generates `Id` server-side on insert and enforces FLS /
+        // required createable fields via REST. Generic relational NOT NULL /
+        // PK checks falsely reject new rows whose `Id` is null.
+        return validate_salesforce_id_column(options);
     }
     if let Some(error) = validate_iotdb_existing_rows(options) {
         return Some(error);

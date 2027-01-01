@@ -1,8 +1,13 @@
 import { spawn } from "node:child_process";
 
+const fullFeatures = process.env.DBX_DEV_FULL_FEATURES === "1";
+
 const env = {
   ...process.env,
   RUST_LOG: process.env.RUST_LOG || "info",
+  // Local dev skips heavy PDB debuginfo by default to cut RAM usage, link time,
+  // and `target/debug` disk bloat; CI/release builds are unaffected.
+  CARGO_PROFILE_DEV_DEBUG: process.env.CARGO_PROFILE_DEV_DEBUG ?? "0",
 };
 
 const hasCargoWatch = await commandSucceeds("cargo", ["watch", "--version"]);
@@ -11,7 +16,18 @@ if (!hasCargoWatch) {
   console.warn("cargo-watch is not installed; running dbx-web without hot reload. Install with: cargo install cargo-watch");
 }
 
-const args = hasCargoWatch ? ["watch", "-x", "run -p dbx-web"] : ["run", "-p", "dbx-web"];
+// Fast local dev drops heavy optional features (DynamoDB AWS SDK, MQ admin,
+// DuckDB sidecar, system-fonts) while keeping SQLite/MySQL/Postgres/Salesforce/
+// Elasticsearch/OpenSearch/etc. Set DBX_DEV_FULL_FEATURES=1 for all features.
+const cargoRunArgs = fullFeatures
+  ? ["run", "-p", "dbx-web"]
+  : ["run", "-p", "dbx-web", "--no-default-features", "--features", "sqlite-sqlcipher"];
+
+if (!fullFeatures) {
+  console.info("[dev-backend] Fast dev mode: debug=0, features=sqlite-sqlcipher (set DBX_DEV_FULL_FEATURES=1 for all features)");
+}
+
+const args = hasCargoWatch ? ["watch", "-x", cargoRunArgs.join(" ")] : cargoRunArgs;
 const child = spawn("cargo", args, {
   cwd: process.cwd(),
   env,

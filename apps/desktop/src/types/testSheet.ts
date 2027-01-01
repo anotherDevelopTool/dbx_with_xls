@@ -144,10 +144,14 @@ export interface TestSheetSection {
   nextRecordsUrl?: string;
   /** Raw column indexes that are read-only in Salesforce (Id, dotted parent columns, updateable=false). */
   salesforceReadOnlyColumnIndexes?: number[];
+  /** Salesforce RecordType options for this sObject (used for `id:developerName` display and dropdown editing). */
+  salesforceRecordTypes?: Array<{ id: string; developerName: string; name?: string }>;
   /** True when this section was auto-split from a Salesforce parent-to-child subquery column. */
   isSubqueryChild?: boolean;
   /** Parent section ID when `isSubqueryChild` is true. */
   parentSectionId?: string;
+  /** Explicit SOQL relationship origin for a decomposed Salesforce parent section (prevents reverse/unrelated `referenceTo` collisions). */
+  salesforceParentLink?: { fromSectionId: string; fromFkField: string };
   /** Cached Id -> SystemModstamp map for fast Salesforce DB Diff probing. */
   lastModstampById?: Record<string, string>;
 }
@@ -239,8 +243,8 @@ export interface TestSheetImportSectionPlan {
   generatedPkEdits?: Record<number, Record<number, CellValue>>;
   /** Auto-generated PK values per workingRowIndex -> colIndex -> value in Full Sync mode. */
   generatedWorkingPkEdits?: Record<number, Record<number, CellValue>>;
-  /** Maps Salesforce insert statements (0-based within this section's statements) to grid rows for server Id backfill. */
-  salesforceInsertTargets?: Array<{ localStmtIndex: number; rowKind: "existing" | "new"; rowIndex: number; idColIndex: number }>;
+  /** Maps Salesforce insert statements (0-based within this section's statements) to grid rows for server Id backfill and `@tmp:` resolution. */
+  salesforceInsertTargets?: Array<{ localStmtIndex: number; rowKind: "existing" | "new"; rowIndex: number; idColIndex: number; tempRef?: string }>;
   validationError?: string;
 }
 

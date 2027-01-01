@@ -1,7 +1,7 @@
 import type { CellValue } from "@/lib/dataGrid/cellValue";
 import { resolveNewRowsWithAutoPrimaryKeys } from "@/lib/testSheet/testSheetPkGenerator";
 import { getSectionPrimaryKeyColumnIndexes } from "@/lib/testSheet/testSheetSelection";
-import { isSalesforceDatabaseType, parseSalesforceColumnExtra } from "@/lib/testSheet/testSheetSalesforce";
+import { collectExistingSalesforceTempRefs, isSalesforceDatabaseType, nextSalesforceTempRef, parseSalesforceColumnExtra } from "@/lib/testSheet/testSheetSalesforce";
 import type { TestSheetSection, TestSheetSession } from "@/types/testSheet";
 
 export interface TestSheetTableRelation {
@@ -93,13 +93,18 @@ export function inferTestSheetRelations(sections: readonly TestSheetSection[], s
   if (sections.length < 2) return [];
   const relations: TestSheetTableRelation[] = [];
   const seen = new Set<string>();
+  const explicitPairs = new Set<string>();
+  const pairKey = (idA: string, idB: string) => (idA < idB ? `${idA}|${idB}` : `${idB}|${idA}`);
 
-  const addRelation = (leftSec: TestSheetSection, leftCol: number, rightSec: TestSheetSection, rightCol: number, source: "sql-join" | "pk-column") => {
+  const addRelation = (leftSec: TestSheetSection, leftCol: number, rightSec: TestSheetSection, rightCol: number, source: "sql-join" | "pk-column", isExplicit = false) => {
     if (leftSec.id === rightSec.id || leftCol < 0 || rightCol < 0) return;
     const [aSec, aCol, bSec, bCol] = leftSec.id < rightSec.id ? [leftSec, leftCol, rightSec, rightCol] : [rightSec, rightCol, leftSec, leftCol];
     const sig = `${aSec.id}:${aCol}|${bSec.id}:${bCol}`;
     if (seen.has(sig)) return;
     seen.add(sig);
+    if (isExplicit) {
+      explicitPairs.add(pairKey(aSec.id, bSec.id));
+    }
     relations.push({
       leftSectionId: aSec.id,
       leftColIndex: aCol,
@@ -111,23 +116,38 @@ export function inferTestSheetRelations(sections: readonly TestSheetSection[], s
     });
   };
 
+  // Exclude auto-split subquery child sections from table-name lookup so FK references
+  // never accidentally point to a subquery child instead of the real parent sObject section.
   const sectionByTable = new Map<string, TestSheetSection>();
   for (const sec of sections) {
+    if (sec.isSubqueryChild) continue;
     const tbl = sectionTableName(sec);
     if (tbl && !sectionByTable.has(tbl)) {
       sectionByTable.set(tbl, sec);
     }
   }
 
-  // 0. Explicit parent-to-child SOQL subquery split sections
+  // 0. Explicit parent-to-child SOQL subquery split sections & explicit decomposed Salesforce links.
   const sectionById = new Map<string, TestSheetSection>(sections.map((s) => [s.id, s]));
   for (const sec of sections) {
-    if (!sec.isSubqueryChild || !sec.parentSectionId) continue;
-    const parentSec = sectionById.get(sec.parentSectionId);
-    if (!parentSec) continue;
-    const parentIdIdx = findColumnIndex(parentSec, "id");
-    if (parentIdIdx >= 0 && sec.columns.length > 0) {
-      addRelation(parentSec, parentIdIdx, sec, 0, "pk-column");
+    if (sec.isSubqueryChild && sec.parentSectionId) {
+      const parentSec = sectionById.get(sec.parentSectionId);
+      if (parentSec) {
+        const parentIdIdx = findColumnIndex(parentSec, "id");
+        if (parentIdIdx >= 0 && sec.columns.length > 0) {
+          addRelation(parentSec, parentIdIdx, sec, 0, "sql-join", true);
+        }
+      }
+    }
+    if (sec.salesforceParentLink) {
+      const fromSec = sectionById.get(sec.salesforceParentLink.fromSectionId);
+      if (fromSec) {
+        const fkIdx = findColumnIndex(fromSec, sec.salesforceParentLink.fromFkField);
+        const targetIdIdx = findColumnIndex(sec, "id");
+        if (fkIdx >= 0 && targetIdIdx >= 0) {
+          addRelation(fromSec, fkIdx, sec, targetIdIdx, "sql-join", true);
+        }
+      }
     }
   }
 
@@ -182,8 +202,11 @@ export function inferTestSheetRelations(sections: readonly TestSheetSection[], s
     }
   }
 
-  // 3. Salesforce metadata `referenceTo` & `<sObject>Id` convention (handles generic `Id` PKs)
+  // 3. Salesforce metadata `referenceTo` & `<sObject>Id` convention (handles generic `Id` PKs).
+  // Skip any section pair that already has an explicit SOQL/subquery link so unrelated or
+  // bidirectional fields (e.g. `Account.ContractManager__c` -> `Contact`) never hijack linking.
   for (const sec of sections) {
+    if (sec.isSubqueryChild) continue;
     const metaCols = sec.editability.tableMeta?.columns ?? [];
     const metaByLower = new Map(metaCols.map((c) => [c.name.toLowerCase(), c]));
     for (let colIdx = 0; colIdx < sec.columns.length; colIdx += 1) {
@@ -198,6 +221,10 @@ export function inferTestSheetRelations(sections: readonly TestSheetSection[], s
         for (const targetObj of extra.referenceTo) {
           const targetSec = sectionByTable.get(normalizeIdent(targetObj));
           if (!targetSec || targetSec.id === sec.id) continue;
+          if (explicitPairs.has(pairKey(sec.id, targetSec.id))) {
+            matchedViaMetadata = true;
+            continue;
+          }
           const targetIdIdx = findColumnIndex(targetSec, "id");
           if (targetIdIdx >= 0) {
             addRelation(sec, colIdx, targetSec, targetIdIdx, "pk-column");
@@ -209,7 +236,7 @@ export function inferTestSheetRelations(sections: readonly TestSheetSection[], s
       if (!matchedViaMetadata && normCol.endsWith("id") && normCol.length > 2) {
         const stem = normCol.slice(0, -2);
         const targetSec = sectionByTable.get(stem);
-        if (targetSec && targetSec.id !== sec.id) {
+        if (targetSec && targetSec.id !== sec.id && !explicitPairs.has(pairKey(sec.id, targetSec.id))) {
           const targetIdIdx = findColumnIndex(targetSec, "id");
           if (targetIdIdx >= 0) {
             addRelation(sec, colIdx, targetSec, targetIdIdx, "pk-column");
@@ -464,7 +491,7 @@ export function computeLinkedRowsMap(session: Pick<TestSheetSession, "sections" 
  * child sections whose join/FK column references the anchor PK — rewriting child FKs
  * to the new anchor PK and generating fresh child PKs where distinct.
  */
-export function buildCascadeClonePlan(session: Pick<TestSheetSession, "sections" | "sourceSql">, anchor: TestSheetLinkedAnchor): CascadeClonePlan {
+export function buildCascadeClonePlan(session: Pick<TestSheetSession, "sections" | "sourceSql" | "databaseType">, anchor: TestSheetLinkedAnchor): CascadeClonePlan {
   const byId = new Map(session.sections.map((s) => [s.id, s]));
   const anchorSec = byId.get(anchor.sectionId);
   if (!anchorSec || !anchorSec.editability.editable || !anchorSec.editability.allowInsert) {
@@ -476,6 +503,14 @@ export function buildCascadeClonePlan(session: Pick<TestSheetSession, "sections"
     return { additions: [], totalClonedRows: 0, clonedTableCount: 0 };
   }
 
+  const isSalesforce = isSalesforceDatabaseType(session.databaseType);
+  const usedTempRefs = isSalesforce ? collectExistingSalesforceTempRefs(session.sections) : new Set<string>();
+  const allocTempRef = (sec: TestSheetSection): string => {
+    const ref = nextSalesforceTempRef(sec.editability.tableMeta?.tableName ?? sec.title, usedTempRefs);
+    usedTempRefs.add(ref);
+    return ref;
+  };
+
   const anchorPkIndexes = [...getSectionPrimaryKeyColumnIndexes(anchorSec)];
   const clonedAnchorDraft = [...sourceRow];
   const oldAnchorPkValues = new Map<number, string>();
@@ -484,14 +519,19 @@ export function buildCascadeClonePlan(session: Pick<TestSheetSession, "sections"
     if (isNonEmptyKeyValue(oldVal)) {
       oldAnchorPkValues.set(pkIdx, keyStr(oldVal));
     }
-    clonedAnchorDraft[pkIdx] = null;
+    clonedAnchorDraft[pkIdx] = isSalesforce ? allocTempRef(anchorSec) : null;
   }
 
-  const anchorResolved = resolveNewRowsWithAutoPrimaryKeys({
-    ...anchorSec,
-    newRows: [...anchorSec.newRows, clonedAnchorDraft],
-  });
-  const finalAnchorRow = anchorResolved.resolvedNewRows[anchorResolved.resolvedNewRows.length - 1] ?? clonedAnchorDraft;
+  let finalAnchorRow: CellValue[];
+  if (isSalesforce) {
+    finalAnchorRow = clonedAnchorDraft;
+  } else {
+    const anchorResolved = resolveNewRowsWithAutoPrimaryKeys({
+      ...anchorSec,
+      newRows: [...anchorSec.newRows, clonedAnchorDraft],
+    });
+    finalAnchorRow = anchorResolved.resolvedNewRows[anchorResolved.resolvedNewRows.length - 1] ?? clonedAnchorDraft;
+  }
 
   const additions: CascadeCloneSectionAddition[] = [{ sectionId: anchorSec.id, rows: [finalAnchorRow] }];
   let totalClonedRows = 1;
@@ -539,7 +579,7 @@ export function buildCascadeClonePlan(session: Pick<TestSheetSession, "sections"
       draft[childColIdx] = newPk;
       for (const cPkIdx of childPkIndexes) {
         if (cPkIdx !== childColIdx) {
-          draft[cPkIdx] = null;
+          draft[cPkIdx] = isSalesforce ? allocTempRef(childSec) : null;
         }
       }
       matchedChildDrafts.push(draft);
@@ -551,7 +591,7 @@ export function buildCascadeClonePlan(session: Pick<TestSheetSession, "sections"
       draft[childColIdx] = newPk;
       for (const cPkIdx of childPkIndexes) {
         if (cPkIdx !== childColIdx) {
-          draft[cPkIdx] = null;
+          draft[cPkIdx] = isSalesforce ? allocTempRef(childSec) : null;
         }
       }
       matchedChildDrafts.push(draft);
@@ -559,13 +599,18 @@ export function buildCascadeClonePlan(session: Pick<TestSheetSession, "sections"
 
     if (matchedChildDrafts.length === 0) continue;
 
-    const childResolved = resolveNewRowsWithAutoPrimaryKeys({
-      ...childSec,
-      newRows: [...childSec.newRows, ...matchedChildDrafts],
-    });
-    const finalChildRows = childResolved.resolvedNewRows.slice(childSec.newRows.length);
-    additions.push({ sectionId: childSec.id, rows: finalChildRows });
-    totalClonedRows += finalChildRows.length;
+    if (isSalesforce) {
+      additions.push({ sectionId: childSec.id, rows: matchedChildDrafts });
+      totalClonedRows += matchedChildDrafts.length;
+    } else {
+      const childResolved = resolveNewRowsWithAutoPrimaryKeys({
+        ...childSec,
+        newRows: [...childSec.newRows, ...matchedChildDrafts],
+      });
+      const finalChildRows = childResolved.resolvedNewRows.slice(childSec.newRows.length);
+      additions.push({ sectionId: childSec.id, rows: finalChildRows });
+      totalClonedRows += finalChildRows.length;
+    }
   }
 
   return {

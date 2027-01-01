@@ -32,7 +32,7 @@ import { connectionQueryExecutionSchema, connectionUsesDatabaseObjectTreeMode, e
 import { uuid } from "@/lib/common/utils";
 import { buildDisplayedRowsForDiff, cellsEqual, computeTestSheetSectionDiff } from "@/lib/testSheet/testSheetDiff";
 import { applyDateDeltaToCell, type DateTimeDelta } from "@/lib/testSheet/testSheetDate";
-import { executeTestSheetFullSyncPlan, executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount, TEST_SHEET_BATCH_SIZE, type TestSheetCommitExecutionOptions } from "@/lib/testSheet/testSheetImport";
+import { executeSalesforceStagedImportPlan, executeTestSheetFullSyncPlan, executeTestSheetImportPlan, sectionChangeCounts, sessionTotalChangeCount, TEST_SHEET_BATCH_SIZE, type TestSheetCommitExecutionOptions } from "@/lib/testSheet/testSheetImport";
 import { buildCascadeClonePlan, buildLinkedOverlayQuerySql, collectPaginatedLinkedTargets, dedupeOverlayRows } from "@/lib/testSheet/testSheetRelations";
 import { getTestSheetSnapshot, saveTestSheetSnapshot } from "@/lib/testSheet/testSheetSnapshots";
 import { generateSmartFillValue, type TestSheetSmartFillMode } from "@/lib/testSheet/testSheetSmartFill";
@@ -40,13 +40,22 @@ import { getSectionPrimaryKeyColumnIndexes, getSectionVisibleColumnIndexes, merg
 import { computeDefaultHiddenColumnIndexes, deriveTestSheetStatementTitle, extractTestSheetStatements } from "@/lib/testSheet/testSheetSql";
 import {
   analyzeSalesforceSoql,
+  augmentRootSoqlForRelations,
   buildSalesforceModstampProbeSql,
   buildSalesforcePaginatedSoql,
+  buildSalesforceParentSectionQueryPlan,
+  computeSalesforceHiddenExtraColumnIndexes,
   computeSalesforceReadOnlyColumnIndexes,
   ensureSalesforceIdInSoql,
+  extractRelationIdsFromRows,
   extractSalesforceSubqueryChildSections,
+  findSalesforceSubqueryColumnNames,
   formatSalesforceColumnCommentWithPicklist,
   isSalesforceDatabaseType,
+  isSalesforceTempRef,
+  normalizeSalesforceSectionColumns,
+  resolveSalesforceRelationChains,
+  type SalesforceRelationNode,
 } from "@/lib/testSheet/testSheetSalesforce";
 import { buildSearchEnginePaginatedRequest, isSearchEngineDatabaseType, parseSearchEngineRequest, projectSearchEngineResultWithSchema } from "@/lib/testSheet/testSheetSearchEngine";
 import type { ColumnInfo, ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
@@ -968,6 +977,18 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     section.columnWidths[colIndex] = Math.max(72, Math.min(640, Math.round(widthPx)));
   }
 
+  function reorderSections(sessionId: string, fromSectionId: string, toSectionId: string): void {
+    const session = sessions.value[sessionId];
+    if (!session || fromSectionId === toSectionId) return;
+    const fromIdx = session.sections.findIndex((s) => s.id === fromSectionId);
+    const toIdx = session.sections.findIndex((s) => s.id === toSectionId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    const [moved] = session.sections.splice(fromIdx, 1);
+    if (moved) {
+      session.sections.splice(toIdx, 0, moved);
+    }
+  }
+
   function applyCellValueMutation(section: TestSheetSection, rowIndex: number, colIndex: number, value: CellValue): boolean {
     const baseRow = section.workingRows[rowIndex];
     if (!baseRow) return false;
@@ -1250,6 +1271,13 @@ export const useTestSheetStore = defineStore("testSheet", () => {
       for (let c = 0; c < values.length; c += 1) {
         const targetColIdx = visibleColIndexes[startVisColIdx + c];
         if (targetColIdx === undefined) break;
+        // Skip read-only Salesforce columns (Id on existing rows, dotted parent columns, updateable=false).
+        if (section.salesforceReadOnlyColumnIndexes?.includes(targetColIdx)) {
+          const colName = section.columns[targetColIdx] ?? "";
+          if (targetVisualRow < section.workingRows.length || colName.toLowerCase() === "id" || colName.includes(".")) {
+            continue;
+          }
+        }
         const normalized = normalizePastedCellValue(section, targetColIdx, values[c]);
         setVisualCellValue(section, targetVisualRow, targetColIdx, normalized);
         applied += 1;
@@ -1464,11 +1492,43 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         raw = await executeSingleStatement(connectionId, database, sfPlan.sqlToExecute, schema, catalog, timeoutSecs, sfPlan.effectiveLimit, onExecutionId);
       }
 
-      const rows = raw.rows.slice(0, sfPlan.effectiveLimit);
+      const collectedRows = [...raw.rows];
+      let hasMore = Boolean(raw.has_more);
+      let nextCursor = raw.session_id ?? undefined;
+      let hop = 0;
+      const MAX_CURSOR_FILL_HOPS = 5;
+
+      // Salesforce REST may shrink a single response batch below LIMIT (e.g. 72 of 100 rows)
+      // when parent-to-child subqueries are present. Follow `nextRecordsUrl` to fill the page
+      // so rows 73-100 are not skipped when navigating to page 2.
+      while (collectedRows.length < sfPlan.effectiveLimit && hasMore && nextCursor && hop < MAX_CURSOR_FILL_HOPS && !shouldAbort?.() && !raw.execution_error) {
+        hop += 1;
+        const remaining = sfPlan.effectiveLimit - collectedRows.length;
+        const execId = uuid();
+        onExecutionId?.(execId);
+        const nextRaw = await api.executeQuery(connectionId, database, sfPlan.sqlToExecute, schema, execId, {
+          timeoutSecs,
+          maxRows: remaining,
+          resultSessionId: nextCursor,
+          catalog,
+        });
+        if (nextRaw.execution_error || !nextRaw.rows?.length) {
+          hasMore = false;
+          nextCursor = undefined;
+          break;
+        }
+        collectedRows.push(...nextRaw.rows);
+        hasMore = Boolean(nextRaw.has_more);
+        nextCursor = nextRaw.session_id ?? undefined;
+      }
+
+      const rows = collectedRows.slice(0, sfPlan.effectiveLimit);
       const serverTotal = typeof raw.affected_rows === "number" && raw.affected_rows >= 0 ? raw.affected_rows : undefined;
-      const totalRows = serverTotal !== undefined && (serverTotal > 0 || rows.length === 0) ? serverTotal : (knownTotalRows ?? (page - 1) * pageSize + rows.length);
+      // On page > 1, Salesforce `LIMIT n OFFSET m` caps `totalSize` to `n`, so preserve
+      // the real `knownTotalRows` captured on page 1 (e.g. 310 -> stays 2/4 instead of 2/2).
+      const totalRows = page > 1 && knownTotalRows !== undefined && knownTotalRows > 0 ? knownTotalRows : serverTotal !== undefined && (serverTotal > 0 || rows.length === 0) ? serverTotal : (knownTotalRows ?? (page - 1) * pageSize + rows.length);
       const totalPages = Math.max(page, Math.ceil(totalRows / pageSize));
-      const hasMorePages = Boolean(raw.has_more) || page < totalPages;
+      const hasMorePages = hasMore || page < totalPages;
       return {
         result: {
           ...raw,
@@ -1477,7 +1537,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         hasMorePages,
         totalRows,
         totalPages,
-        nextRecordsUrl: raw.session_id ?? undefined,
+        nextRecordsUrl: nextCursor,
       };
     }
 
@@ -1705,11 +1765,82 @@ export const useTestSheetStore = defineStore("testSheet", () => {
           ambiguousColumns: string[];
           hasSelectStar: boolean;
         };
+        sfRelationNodes?: SalesforceRelationNode[];
+        sfRootObject?: string;
       }
+
+      const loadSfFieldsForObject = async (sObjectName: string): Promise<ColumnInfo[]> => {
+        if (!effectiveDbType) return [];
+        const loaded = await loadTableMetadata({
+          connectionId: sourceTab.connectionId,
+          database: executionDatabase,
+          schema: undefined,
+          tableName: sObjectName,
+          databaseType: effectiveDbType,
+          driverProfile: conn?.driver_profile,
+          catalog: sourceTab.catalog,
+        });
+        return loaded.metadata.columns;
+      };
+
+      const sfRecordTypeCache = new Map<string, Array<{ id: string; developerName: string; name?: string }>>();
+      const loadSfRecordTypesForObject = async (sObjectName: string): Promise<Array<{ id: string; developerName: string; name?: string }>> => {
+        const cleanObj = sObjectName.replace(/[^A-Za-z0-9_]/g, "");
+        if (!cleanObj || !isSalesforceDatabaseType(effectiveDbType)) return [];
+        const key = cleanObj.toLowerCase();
+        const cached = sfRecordTypeCache.get(key);
+        if (cached) return cached;
+        try {
+          const rtSql = `SELECT Id, DeveloperName, Name FROM RecordType WHERE SobjectType = '${cleanObj}' AND IsActive = true ORDER BY DeveloperName`;
+          const res = await executeSingleStatement(sourceTab.connectionId, executionDatabase, rtSql, executionSchema, sourceTab.catalog, timeoutSecs, 200);
+          if (res.execution_error || !res.rows?.length) {
+            sfRecordTypeCache.set(key, []);
+            return [];
+          }
+          const idIdx = res.columns.findIndex((c) => c.toLowerCase() === "id");
+          const devIdx = res.columns.findIndex((c) => c.toLowerCase() === "developername");
+          const nameIdx = res.columns.findIndex((c) => c.toLowerCase() === "name");
+          const list: Array<{ id: string; developerName: string; name?: string }> = [];
+          for (const row of res.rows) {
+            const id = idIdx >= 0 ? String(row[idIdx] ?? "").trim() : "";
+            const developerName = devIdx >= 0 ? String(row[devIdx] ?? "").trim() : "";
+            const name = nameIdx >= 0 ? String(row[nameIdx] ?? "").trim() : undefined;
+            if (id) list.push({ id, developerName, name });
+          }
+          sfRecordTypeCache.set(key, list);
+          return list;
+        } catch {
+          sfRecordTypeCache.set(key, []);
+          return [];
+        }
+      };
 
       const extractionTasks: ExpandedExtractionTask[] = [];
       for (const stmt of statements) {
         if (isCancelled()) break;
+
+        // Salesforce SOQL path: resolve `__r` parent relationship chains via describe metadata
+        // instead of passing SOQL to the generic ANSI SQL decomposer.
+        if (isSalesforceDatabaseType(effectiveDbType)) {
+          const sfAnalysis = analyzeSalesforceSoql(stmt.sql);
+          let sfRelationNodes: SalesforceRelationNode[] | undefined;
+          if (sfAnalysis.sObject && !sfAnalysis.hasGroupByOrAggregate) {
+            const resolvedNodes = await resolveSalesforceRelationChains(sfAnalysis.sObject, stmt.sql, loadSfFieldsForObject).catch(() => []);
+            if (isCancelled()) break;
+            if (resolvedNodes.length > 0) {
+              sfRelationNodes = resolvedNodes;
+            }
+          }
+          extractionTasks.push({
+            statementIndex: extractionTasks.length,
+            sql: stmt.sql,
+            title: sfAnalysis.sObject || stmt.title,
+            sfRelationNodes,
+            sfRootObject: sfAnalysis.sObject ?? undefined,
+          });
+          continue;
+        }
+
         const decomposition = await api.analyzeTestSheetSqlDecomposition(stmt.sql, effectiveDbType).catch(() => null);
         if (isCancelled()) break;
         if (decomposition?.shouldDecompose && decomposition.tables.length > 0) {
@@ -1795,6 +1926,22 @@ export const useTestSheetStore = defineStore("testSheet", () => {
         }
         let prepared = await resolveStatementExecutionAndEditability(sourceTab, stmt.sql, conn, effectiveDbType, executionDatabase);
         if (isCancelled()) return;
+
+        // Phase 2a (Salesforce): augment root SOQL with missing Id, chain FK projections,
+        // AND all remaining projectable fields from describe metadata (even when there are no
+        // decomposed parent relation nodes — e.g. `SELECT Id, Profile.Name, (SELECT ... FROM PermissionSetAssignments) FROM User`).
+        let sfAugment: { sql: string; injectedFields: string[]; injectedId: boolean; visibleFields: string[] } | undefined;
+        const rootSfAnalysis = isSalesforceDatabaseType(effectiveDbType) ? analyzeSalesforceSoql(stmt.sql) : null;
+        if (rootSfAnalysis?.sObject && !rootSfAnalysis.hasGroupByOrAggregate) {
+          const rootObjName = stmt.sfRootObject ?? rootSfAnalysis.sObject;
+          const rootMetaCols = await loadSfFieldsForObject(rootObjName).catch(() => [] as ColumnInfo[]);
+          sfAugment = augmentRootSoqlForRelations(stmt.sql, stmt.sfRelationNodes ?? [], rootMetaCols);
+          prepared = {
+            ...prepared,
+            executedSql: sfAugment.sql,
+          };
+        }
+
         try {
           const trackExecutionId = (execId: string) => {
             activeExportExecutionIds.set(sessionId, execId);
@@ -1889,9 +2036,188 @@ export const useTestSheetStore = defineStore("testSheet", () => {
 
           const slotSections: TestSheetSection[] = [candidateSection];
           if (isSalesforceDatabaseType(effectiveDbType) && !result.execution_error) {
+            if (candidateSection.columns.some((c) => c.toLowerCase() === "recordtypeid")) {
+              const rootObj = candidateSection.editability.tableMeta?.tableName ?? stmt.sfRootObject;
+              if (rootObj) {
+                const rts = await loadSfRecordTypesForObject(rootObj);
+                if (rts.length > 0) candidateSection.salesforceRecordTypes = rts;
+              }
+            }
+            // Hide `RecordType.DeveloperName` on root section when present.
+            candidateSection.columns.forEach((colName, idx) => {
+              if (colName.toLowerCase() === "recordtype.developername" && !candidateSection.userHiddenColumnIndexes.includes(idx)) {
+                candidateSection.userHiddenColumnIndexes.push(idx);
+              }
+            });
+            const subqueryColNames = findSalesforceSubqueryColumnNames(candidateSection);
             const subqueryChildren = extractSalesforceSubqueryChildSections(candidateSection, uuid);
             if (subqueryChildren.length > 0) {
               slotSections.push(...subqueryChildren);
+            }
+
+            // Hide extra auto-fetched describe fields on the root section (keep only originally
+            // selected own fields + Id visible; skip when `FIELDS(...)` was explicitly used).
+            if (sfAugment) {
+              const usesFieldsFn = sfAugment.visibleFields.some((f) => /^FIELDS\s*\(/i.test(f));
+              if (!usesFieldsFn) {
+                const extraHidden = computeSalesforceHiddenExtraColumnIndexes(candidateSection.columns, sfAugment.visibleFields, candidateSection.hiddenColumnIndexes);
+                const autoHidden = new Set([...candidateSection.userHiddenColumnIndexes, ...extraHidden]);
+                candidateSection.userHiddenColumnIndexes = [...autoHidden];
+              }
+            }
+
+            // Phase 2b (Salesforce relation decomposition): concurrently fetch each decomposed
+            // parent object with ALL its own fields, then normalize every section so `Id` is
+            // always column 0, dotted columns from other objects are stripped, and extracted
+            // JSON subquery columns are removed from the parent section.
+            if (stmt.sfRelationNodes?.length) {
+              const sectionIdByPathKey = new Map<string, string>();
+              const parentIdsByPathKey = new Map<string, string>();
+              for (const n of stmt.sfRelationNodes) {
+                parentIdsByPathKey.set(n.pathKey, uuid());
+              }
+              sectionIdByPathKey.set("", candidateSection.id);
+              for (const [k, id] of parentIdsByPathKey.entries()) {
+                sectionIdByPathKey.set(k, id);
+              }
+
+              const parentSections = await Promise.all(
+                stmt.sfRelationNodes.map(async (node, nodeIdx): Promise<TestSheetSection | null> => {
+                  if (isCancelled()) return null;
+                  const parentSectionId = parentIdsByPathKey.get(node.pathKey) ?? uuid();
+                  const fromSectionId = sectionIdByPathKey.get(node.parentPathKey) ?? candidateSection.id;
+                  const ids = extractRelationIdsFromRows(candidateSection.columns, candidateSection.workingRows, node.idProjection);
+                  if (ids.length === 0) return null;
+                  const targetMetaCols = await loadSfFieldsForObject(node.targetObject).catch(() => [] as ColumnInfo[]);
+                  if (isCancelled()) return null;
+                  const parentPlan = buildSalesforceParentSectionQueryPlan(node, ids, targetMetaCols, {
+                    queryAll: session.salesforceQueryAll,
+                    includeAllFields: true,
+                  });
+                  if (!parentPlan) return null;
+                  const parentSql = parentPlan.sql;
+
+                  try {
+                    const parentPrepared = await resolveStatementExecutionAndEditability(sourceTab, parentSql, conn, effectiveDbType, executionDatabase);
+                    if (isCancelled()) return null;
+                    const parentPage = await fetchPaginatedStatementPage(sourceTab.connectionId, executionDatabase, parentPrepared.executedSql, effectiveDbType, executionSchema, sourceTab.catalog, 1, Math.min(Math.max(pageSize, ids.length), 2000), timeoutSecs, undefined, undefined, isCancelled, {
+                      queryAll: session.salesforceQueryAll,
+                    });
+                    if (isCancelled()) return null;
+                    const pResult = parentPage.result;
+                    const pMeta = await parentPrepared.editabilityPromise(pResult);
+                    const pBaseline = cloneRows(pResult.rows as CellValue[][]);
+                    const pWorking = cloneRows(pResult.rows as CellValue[][]);
+                    const pCols = [...pResult.columns];
+                    const pBackendHidden = [...(pResult.hidden_column_indexes ?? [])];
+                    const pUserHidden = computeSalesforceHiddenExtraColumnIndexes(pCols, parentPlan.visibleColumns, pBackendHidden);
+
+                    const rtPromise = pCols.some((c) => c.toLowerCase() === "recordtypeid") ? loadSfRecordTypesForObject(node.targetObject) : Promise.resolve([]);
+                    const pModstampPromise = Promise.resolve().then(() => {
+                      const pIdIdx = pCols.findIndex((c) => c.toLowerCase() === "id");
+                      const pModIdx = pCols.findIndex((c) => c.toLowerCase() === "systemmodstamp");
+                      if (pIdIdx < 0 || pModIdx < 0) return undefined;
+                      const map: Record<string, string> = {};
+                      for (const r of pWorking) {
+                        const idVal = r[pIdIdx];
+                        const modVal = r[pModIdx];
+                        if (typeof idVal === "string" && idVal && typeof modVal === "string" && modVal) {
+                          map[idVal] = modVal;
+                        }
+                      }
+                      return Object.keys(map).length > 0 ? map : undefined;
+                    });
+                    const [salesforceRecordTypes, pModstamp] = await Promise.all([rtPromise, pModstampPromise]);
+
+                    // Always hide `RecordType.DeveloperName` since `RecordTypeId` renders as `id:developerName`.
+                    const finalParentHidden = new Set(pUserHidden);
+                    pCols.forEach((colName, idx) => {
+                      if (colName.toLowerCase() === "recordtype.developername") {
+                        finalParentHidden.add(idx);
+                      }
+                    });
+
+                    return {
+                      id: parentSectionId,
+                      statementIndex: stmt.statementIndex * 100 + nodeIdx + 1,
+                      sql: parentSql,
+                      executedSql: parentPrepared.executedSql,
+                      title: node.targetObject,
+                      columns: pCols,
+                      columnTypes: [...(pResult.column_types ?? [])],
+                      columnComments: pMeta.columnComments,
+                      columnTypeLabels: pMeta.columnTypeLabels,
+                      hiddenColumnIndexes: pBackendHidden,
+                      userHiddenColumnIndexes: [...finalParentHidden],
+                      baselineRows: pBaseline,
+                      workingRows: pWorking,
+                      dirtyRows: {},
+                      deletedRows: [],
+                      newRows: [],
+                      cellStyles: {},
+                      newRowStyles: {},
+                      columnWidths: {},
+                      editability: pMeta.editability,
+                      customKeyColumns: [],
+                      error: pResult.execution_error ? formatError(pResult.error) : undefined,
+                      executionTimeMs: pResult.execution_time_ms ?? 0,
+                      collapsed: false,
+                      heightPx: computeTargetSectionHeightPx(pResult.rows.length),
+                      page: 1,
+                      pageSize: Math.min(Math.max(pageSize, ids.length), 2000),
+                      hasMorePages: parentPage.hasMorePages,
+                      totalRows: parentPage.totalRows,
+                      totalPages: parentPage.totalPages,
+                      nextRecordsUrl: parentPage.nextRecordsUrl,
+                      salesforceReadOnlyColumnIndexes: pMeta.salesforceReadOnlyColumnIndexes,
+                      salesforceRecordTypes: salesforceRecordTypes.length > 0 ? salesforceRecordTypes : undefined,
+                      salesforceParentLink: { fromSectionId, fromFkField: node.fkFieldName },
+                      lastModstampById: pModstamp,
+                    };
+                  } catch (parentErr) {
+                    return {
+                      id: uuid(),
+                      statementIndex: stmt.statementIndex * 100 + nodeIdx + 1,
+                      sql: parentSql,
+                      executedSql: parentSql,
+                      title: node.targetObject,
+                      columns: [],
+                      columnTypes: [],
+                      hiddenColumnIndexes: [],
+                      userHiddenColumnIndexes: [],
+                      baselineRows: [],
+                      workingRows: [],
+                      dirtyRows: {},
+                      deletedRows: [],
+                      newRows: [],
+                      cellStyles: {},
+                      newRowStyles: {},
+                      columnWidths: {},
+                      editability: { editable: false, reason: "error", allowInsert: false, allowDelete: false },
+                      customKeyColumns: [],
+                      error: parentErr instanceof Error ? parentErr.message : String(parentErr),
+                      executionTimeMs: 0,
+                      collapsed: false,
+                      heightPx: 180,
+                      page: 1,
+                      pageSize,
+                      hasMorePages: false,
+                    };
+                  }
+                }),
+              );
+
+              for (const sec of parentSections) {
+                if (sec) {
+                  normalizeSalesforceSectionColumns(sec, { stripDotted: true });
+                  slotSections.push(sec);
+                }
+              }
+              normalizeSalesforceSectionColumns(candidateSection, { stripDotted: true, stripColumns: subqueryColNames });
+              // Display order: keep the main/root table first, followed by its subquery children
+              // and decomposed parent objects. (Commit/save staging still uses topological order.)
+            } else {
+              normalizeSalesforceSectionColumns(candidateSection, { stripDotted: true, stripColumns: subqueryColNames });
             }
           }
           builtSlots[taskIdx] = slotSections;
@@ -1999,19 +2325,132 @@ export const useTestSheetStore = defineStore("testSheet", () => {
           sec.columnTypeLabels = projected.columnTypeLabels;
         }
       }
+      let nextRows = cloneRows(result.rows as CellValue[][]);
+      if (isSalesforceDatabaseType(session.databaseType)) {
+        // Re-extract any subquery child sections (e.g. `PermissionSetAssignment`) from the
+        // new page's raw result so they stay 100% in sync with the current page of `User`.
+        const rawSnapshot: TestSheetSection = {
+          ...sec,
+          columns: [...result.columns],
+          workingRows: cloneRows(result.rows as CellValue[][]),
+        };
+        const refreshedChildren = extractSalesforceSubqueryChildSections(rawSnapshot, uuid);
+        for (const refreshed of refreshedChildren) {
+          const existingChild = session.sections.find((s) => s.isSubqueryChild && s.parentSectionId === sec.id && s.title.toLowerCase() === refreshed.title.toLowerCase());
+          if (existingChild) {
+            existingChild.columns = refreshed.columns;
+            existingChild.columnTypes = refreshed.columnTypes;
+            existingChild.baselineRows = refreshed.baselineRows;
+            existingChild.workingRows = refreshed.workingRows;
+            existingChild.dirtyRows = {};
+            existingChild.deletedRows = [];
+            existingChild.newRows = [];
+            existingChild.totalRows = refreshed.totalRows;
+            existingChild.totalPages = 1;
+            existingChild.hasMorePages = false;
+            existingChild.heightPx = computeTargetSectionHeightPx(refreshed.workingRows.length);
+            delete sectionHistory.value[existingChild.id];
+          }
+        }
+
+        // Align incoming rows to the normalized `sec.columns` order (Id first, no dotted/JSON cols).
+        const rawIdxByLower = new Map(result.columns.map((c, idx) => [c.toLowerCase(), idx]));
+        nextRows = nextRows.map((rawRow) =>
+          sec.columns.map((col) => {
+            const idx = rawIdxByLower.get(col.toLowerCase());
+            return idx !== undefined ? (rawRow[idx] ?? null) : null;
+          }),
+        );
+      }
+
       sec.page = targetPage;
       sec.pageSize = pageSize;
       sec.hasMorePages = hasMorePages;
       if (totalRows !== undefined) sec.totalRows = totalRows;
       if (totalPages !== undefined) sec.totalPages = totalPages;
       if (nextRecordsUrl !== undefined) sec.nextRecordsUrl = nextRecordsUrl;
-      sec.baselineRows = cloneRows(result.rows as CellValue[][]);
-      sec.workingRows = cloneRows(result.rows as CellValue[][]);
+      sec.baselineRows = cloneRows(nextRows);
+      sec.workingRows = nextRows;
       sec.dirtyRows = {};
       sec.deletedRows = [];
       sec.cellStyles = {};
       delete sectionHistory.value[sec.id];
       reapplySectionSort(sec);
+
+      // Universal Salesforce pagination sync: recursively refresh all decomposed
+      // parent sections linked from the current page (e.g. User -> Profile,
+      // MemberManagement__c -> Opportunity -> Account) using the new page's FK IDs.
+      if (isSalesforceDatabaseType(session.databaseType)) {
+        const visited = new Set<string>([sec.id]);
+        const queue: TestSheetSection[] = [sec];
+        while (queue.length > 0) {
+          const currentSec = queue.shift()!;
+          const dependentParents = session.sections.filter((s) => s.salesforceParentLink?.fromSectionId === currentSec.id && !visited.has(s.id));
+          for (const parentSec of dependentParents) {
+            visited.add(parentSec.id);
+            const fkField = parentSec.salesforceParentLink!.fromFkField;
+            const linkedIds = extractRelationIdsFromRows(currentSec.columns, currentSec.workingRows, fkField).slice(0, 400);
+            if (linkedIds.length === 0) {
+              parentSec.baselineRows = [];
+              parentSec.workingRows = [];
+              parentSec.dirtyRows = {};
+              parentSec.deletedRows = [];
+              parentSec.cellStyles = {};
+              parentSec.page = 1;
+              parentSec.totalRows = 0;
+              parentSec.totalPages = 1;
+              parentSec.hasMorePages = false;
+              parentSec.nextRecordsUrl = undefined;
+              parentSec.heightPx = computeTargetSectionHeightPx(0);
+              delete sectionHistory.value[parentSec.id];
+              queue.push(parentSec);
+              continue;
+            }
+            const baseSql = parentSec.executedSql.replace(/\s+WHERE\b[\s\S]*$/i, "").trimEnd();
+            const inList = linkedIds.map((id) => `'${id}'`).join(", ");
+            const refreshedSql = `${baseSql} WHERE Id IN (${inList})`;
+            parentSec.isLoadingPage = true;
+            try {
+              const parentPageSize = Math.min(Math.max(pageSize, linkedIds.length), 2000);
+              const pPage = await fetchPaginatedStatementPage(session.connectionId, session.database, refreshedSql, session.databaseType, session.schema, session.catalog, 1, parentPageSize, timeoutSecs, undefined, undefined, undefined, {
+                queryAll: session.salesforceQueryAll,
+              });
+              if (pPage.result.execution_error) {
+                parentSec.error = formatError(pPage.result.error);
+                continue;
+              }
+              const pRawIdx = new Map(pPage.result.columns.map((c, idx) => [c.toLowerCase(), idx]));
+              const pAlignedRows = cloneRows(pPage.result.rows as CellValue[][]).map((rawRow) =>
+                parentSec.columns.map((col) => {
+                  const idx = pRawIdx.get(col.toLowerCase());
+                  return idx !== undefined ? (rawRow[idx] ?? null) : null;
+                }),
+              );
+              parentSec.sql = refreshedSql;
+              parentSec.executedSql = refreshedSql;
+              parentSec.error = undefined;
+              parentSec.executionTimeMs = pPage.result.execution_time_ms ?? 0;
+              parentSec.page = 1;
+              parentSec.pageSize = parentPageSize;
+              parentSec.hasMorePages = pPage.hasMorePages;
+              parentSec.totalRows = pPage.totalRows ?? pAlignedRows.length;
+              parentSec.totalPages = pPage.totalPages ?? 1;
+              parentSec.nextRecordsUrl = pPage.nextRecordsUrl;
+              parentSec.baselineRows = cloneRows(pAlignedRows);
+              parentSec.workingRows = pAlignedRows;
+              parentSec.dirtyRows = {};
+              parentSec.deletedRows = [];
+              parentSec.cellStyles = {};
+              parentSec.heightPx = computeTargetSectionHeightPx(pAlignedRows.length);
+              delete sectionHistory.value[parentSec.id];
+              reapplySectionSort(parentSec);
+              queue.push(parentSec);
+            } finally {
+              parentSec.isLoadingPage = false;
+            }
+          }
+        }
+      }
     } finally {
       sec.isLoadingPage = false;
     }
@@ -2022,7 +2461,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     if (!session || session.isExporting) return;
     const normalized = normalizeTestSheetPageSize(newPageSize);
     session.pageSize = normalized;
-    await exportFromQueryTab(session.sourceTabId, undefined, normalized);
+    await exportFromQueryTab(session.sourceTabId, session.sourceSql, normalized);
   }
 
   async function diffSession(sessionId: string, sectionId?: string): Promise<TestSheetSession | null> {
@@ -2216,85 +2655,159 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     const session = sessions.value[sessionId];
     if (!session) throw new Error("Test Sheet session not found.");
     session.isImporting = true;
+
+    const replaceTempRefsAcrossSession = (resolved: ReadonlyMap<string, string>) => {
+      if (resolved.size === 0) return;
+      for (const sec of session.sections) {
+        for (const row of sec.workingRows) {
+          for (let c = 0; c < row.length; c += 1) {
+            const v = row[c];
+            if (isSalesforceTempRef(v)) {
+              const real = resolved.get(v.trim());
+              if (real) row[c] = real;
+            }
+          }
+        }
+        for (const cols of Object.values(sec.dirtyRows)) {
+          for (const [cKey, v] of Object.entries(cols)) {
+            if (isSalesforceTempRef(v)) {
+              const real = resolved.get(v.trim());
+              if (real) cols[Number(cKey)] = real;
+            }
+          }
+        }
+        for (const row of sec.newRows) {
+          for (let c = 0; c < row.length; c += 1) {
+            const v = row[c];
+            if (isSalesforceTempRef(v)) {
+              const real = resolved.get(v.trim());
+              if (real) row[c] = real;
+            }
+          }
+        }
+      }
+    };
+
+    const applyCommittedSection = (section: TestSheetSection, sectionPlan: TestSheetImportPlan["sections"][number] | undefined, includeDeletes: boolean) => {
+      for (const [rowKey, cols] of Object.entries(section.dirtyRows)) {
+        const rowIdx = Number(rowKey);
+        const row = section.workingRows[rowIdx];
+        if (!row) continue;
+        for (const [colKey, value] of Object.entries(cols)) {
+          row[Number(colKey)] = value;
+        }
+      }
+      if (sectionPlan?.generatedWorkingPkEdits) {
+        for (const [rowKey, cols] of Object.entries(sectionPlan.generatedWorkingPkEdits)) {
+          const rowIdx = Number(rowKey);
+          const row = section.workingRows[rowIdx];
+          if (!row) continue;
+          if (!section.cellStyles[rowIdx]) section.cellStyles[rowIdx] = {};
+          for (const [colKey, pkVal] of Object.entries(cols)) {
+            const colIdx = Number(colKey);
+            row[colIdx] = pkVal;
+            section.cellStyles[rowIdx][colIdx] = {
+              ...section.cellStyles[rowIdx][colIdx],
+              backgroundColor: "#a7f3d0",
+              bold: true,
+            };
+          }
+        }
+      }
+      const deletedSet = includeDeletes && plan.mode !== "full-sync" ? new Set(section.deletedRows) : new Set<number>();
+      const remappedStyles: Record<number, Record<number, TestSheetCellStyle>> = {};
+      const nextWorkingRows: CellValue[][] = [];
+      section.workingRows.forEach((row, idx) => {
+        if (!deletedSet.has(idx)) {
+          const newIdx = nextWorkingRows.length;
+          nextWorkingRows.push(row);
+          if (section.cellStyles[idx]) {
+            remappedStyles[newIdx] = section.cellStyles[idx];
+          }
+        }
+      });
+      section.workingRows = nextWorkingRows;
+      section.newRows.forEach((row, idx) => {
+        const newIdx = section.workingRows.length;
+        const nextRow = [...row];
+        if (section.newRowStyles[idx]) {
+          remappedStyles[newIdx] = { ...section.newRowStyles[idx] };
+        }
+        const generatedCols = sectionPlan?.generatedPkEdits?.[idx];
+        if (generatedCols) {
+          if (!remappedStyles[newIdx]) remappedStyles[newIdx] = {};
+          for (const [colKey, pkVal] of Object.entries(generatedCols)) {
+            const colIdx = Number(colKey);
+            nextRow[colIdx] = pkVal;
+            remappedStyles[newIdx][colIdx] = {
+              ...remappedStyles[newIdx][colIdx],
+              backgroundColor: "#a7f3d0",
+              bold: true,
+            };
+          }
+        }
+        section.workingRows.push(nextRow);
+      });
+      section.cellStyles = remappedStyles;
+      section.dirtyRows = {};
+      if (includeDeletes && plan.mode !== "full-sync") {
+        section.deletedRows = [];
+      }
+      section.newRows = [];
+      section.newRowStyles = {};
+      reapplySectionSort(section);
+      delete sectionHistory.value[section.id];
+    };
+
     try {
+      // Salesforce staged topological commit: preserves partial success & resolves `@tmp:` refs.
+      if (isSalesforceDatabaseType(session.databaseType)) {
+        const stagedOutcome = await executeSalesforceStagedImportPlan(
+          session,
+          plan,
+          {
+            onStageCommitted: (secPlan, resolvedTempRefs) => {
+              const section = session.sections.find((s) => s.id === secPlan.sectionId);
+              if (section) {
+                applyCommittedSection(section, secPlan, false);
+              }
+              replaceTempRefsAcrossSession(resolvedTempRefs);
+            },
+            onDeletesCommitted: (secPlan) => {
+              const section = session.sections.find((s) => s.id === secPlan.sectionId);
+              if (!section) return;
+              const deletedSet = new Set(section.deletedRows);
+              const remappedStyles: Record<number, Record<number, TestSheetCellStyle>> = {};
+              const nextWorkingRows: CellValue[][] = [];
+              section.workingRows.forEach((row, idx) => {
+                if (!deletedSet.has(idx)) {
+                  const newIdx = nextWorkingRows.length;
+                  nextWorkingRows.push(row);
+                  if (section.cellStyles[idx]) {
+                    remappedStyles[newIdx] = section.cellStyles[idx];
+                  }
+                }
+              });
+              section.workingRows = nextWorkingRows;
+              section.cellStyles = remappedStyles;
+              section.deletedRows = [];
+              reapplySectionSort(section);
+              delete sectionHistory.value[section.id];
+            },
+          },
+          options,
+        );
+        replaceTempRefsAcrossSession(stagedOutcome.resolvedTempRefs);
+        session.lastImportAt = Date.now();
+        return { affectedRows: stagedOutcome.affectedRows };
+      }
+
       const outcome = plan.mode === "full-sync" ? await executeTestSheetFullSyncPlan(session, plan, options) : await executeTestSheetImportPlan(session, plan, options);
       const committedIds = new Set(plan.sections.map((sec) => sec.sectionId));
       for (const section of session.sections) {
         if (!committedIds.has(section.id)) continue;
-        // Apply pending cell updates to workingRows.
-        for (const [rowKey, cols] of Object.entries(section.dirtyRows)) {
-          const rowIdx = Number(rowKey);
-          const row = section.workingRows[rowIdx];
-          if (!row) continue;
-          for (const [colKey, value] of Object.entries(cols)) {
-            row[Number(colKey)] = value;
-          }
-        }
         const sectionPlan = plan.sections.find((secPlan) => secPlan.sectionId === section.id);
-        // Echo auto-generated PKs for workingRows (Full Sync) before remapping deleted rows.
-        if (sectionPlan?.generatedWorkingPkEdits) {
-          for (const [rowKey, cols] of Object.entries(sectionPlan.generatedWorkingPkEdits)) {
-            const rowIdx = Number(rowKey);
-            const row = section.workingRows[rowIdx];
-            if (!row) continue;
-            if (!section.cellStyles[rowIdx]) section.cellStyles[rowIdx] = {};
-            for (const [colKey, pkVal] of Object.entries(cols)) {
-              const colIdx = Number(colKey);
-              row[colIdx] = pkVal;
-              section.cellStyles[rowIdx][colIdx] = {
-                ...section.cellStyles[rowIdx][colIdx],
-                backgroundColor: "#a7f3d0",
-                bold: true,
-              };
-            }
-          }
-        }
-        // Remove deleted rows (descending index order) and keep styles aligned (skip in full-sync pure-Upsert mode).
-        const deletedSet = plan.mode === "full-sync" ? new Set<number>() : new Set(section.deletedRows);
-        const remappedStyles: Record<number, Record<number, TestSheetCellStyle>> = {};
-        const nextWorkingRows: CellValue[][] = [];
-        section.workingRows.forEach((row, idx) => {
-          if (!deletedSet.has(idx)) {
-            const newIdx = nextWorkingRows.length;
-            nextWorkingRows.push(row);
-            if (section.cellStyles[idx]) {
-              remappedStyles[newIdx] = section.cellStyles[idx];
-            }
-          }
-        });
-        section.workingRows = nextWorkingRows;
-        // Append inserted rows (with any auto-generated PKs echoed back) and highlight generated PK cells.
-        section.newRows.forEach((row, idx) => {
-          const newIdx = section.workingRows.length;
-          const nextRow = [...row];
-          if (section.newRowStyles[idx]) {
-            remappedStyles[newIdx] = { ...section.newRowStyles[idx] };
-          }
-          const generatedCols = sectionPlan?.generatedPkEdits?.[idx];
-          if (generatedCols) {
-            if (!remappedStyles[newIdx]) remappedStyles[newIdx] = {};
-            for (const [colKey, pkVal] of Object.entries(generatedCols)) {
-              const colIdx = Number(colKey);
-              nextRow[colIdx] = pkVal;
-              remappedStyles[newIdx][colIdx] = {
-                ...remappedStyles[newIdx][colIdx],
-                backgroundColor: "#a7f3d0",
-                bold: true,
-              };
-            }
-          }
-          section.workingRows.push(nextRow);
-        });
-        section.cellStyles = remappedStyles;
-        // Clear pending edits while keeping baselineRows intact as requested.
-        section.dirtyRows = {};
-        if (plan.mode !== "full-sync") {
-          section.deletedRows = [];
-        }
-        section.newRows = [];
-        section.newRowStyles = {};
-        reapplySectionSort(section);
-        delete sectionHistory.value[section.id];
+        applyCommittedSection(section, sectionPlan, true);
       }
       session.lastImportAt = Date.now();
       return outcome;
@@ -2886,6 +3399,7 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     toggleSectionCollapsed,
     setAllSectionsCollapsed,
     setSectionHeight,
+    reorderSections,
     setColumnWidth,
     setSectionCustomKeyColumns,
     sortSectionColumn,
