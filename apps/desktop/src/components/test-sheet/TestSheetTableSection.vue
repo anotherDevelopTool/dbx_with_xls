@@ -100,6 +100,7 @@ const props = defineProps<{
   linkedRows?: SectionLinkedRows;
   linkFilterOnly?: boolean;
   isLinkAnchorSection?: boolean;
+  isMainSection?: boolean;
   isDragging?: boolean;
   isDragOver?: boolean;
 }>();
@@ -1176,6 +1177,32 @@ function cancelInlineEdit() {
 function scrollFocusedCellIntoView(visRow: number, visCol: number) {
   const root = containerRef.value;
   if (!root) return;
+  const lastColIdx = Math.max(0, visibleColumns.value.length - 1);
+
+  // Fast exact edge jumps for first/last column (also handles virtual column window).
+  if (visCol === 0) {
+    root.scrollLeft = 0;
+    syncViewportFromPane(root);
+  } else if (visCol >= lastColIdx) {
+    root.scrollLeft = root.scrollWidth;
+    syncViewportFromPane(root);
+    void nextTick(() => {
+      const r = containerRef.value;
+      if (!r) return;
+      r.scrollLeft = r.scrollWidth;
+      syncViewportFromPane(r);
+      const selector = `[data-vis-row="${visRow}"][data-vis-col="${visCol}"]`;
+      const candidates = r.querySelectorAll<HTMLElement>(selector);
+      const mounted = candidates.length > 1 ? (candidates[activePane.value === "right" ? candidates.length - 1 : 0] ?? candidates[0]) : candidates[0];
+      if (mounted) {
+        mounted.scrollIntoView({ block: "nearest", inline: "end" });
+        r.scrollLeft = r.scrollWidth;
+        syncViewportFromPane(r);
+      }
+    });
+    return;
+  }
+
   const selector = `[data-vis-row="${visRow}"][data-vis-col="${visCol}"]`;
   const candidates = root.querySelectorAll<HTMLElement>(selector);
   const target = candidates.length > 1 ? (candidates[activePane.value === "right" ? candidates.length - 1 : 0] ?? candidates[0]) : candidates[0];
@@ -1299,10 +1326,10 @@ function handleTableKeydown(event: KeyboardEvent) {
     moveSelection(-1, 0, event.shiftKey);
   } else if (event.key === "ArrowRight") {
     event.preventDefault();
-    moveSelection(0, 1, event.shiftKey);
+    moveSelection(0, ctrl ? visibleColumns.value.length : 1, event.shiftKey);
   } else if (event.key === "ArrowLeft") {
     event.preventDefault();
-    moveSelection(0, -1, event.shiftKey);
+    moveSelection(0, ctrl ? -visibleColumns.value.length : -1, event.shiftKey);
   } else if (event.key === "Tab") {
     event.preventDefault();
     moveSelection(0, event.shiftKey ? -1 : 1, false);
@@ -1793,13 +1820,14 @@ function startResizeHeight(startEvent: PointerEvent) {
   <section
     :id="`test-sheet-section-${section.id}`"
     class="rounded-lg border border-slate-300/90 bg-background shadow-[0_3px_10px_rgba(15,23,42,0.08)] dark:border-slate-700/85 dark:shadow-[0_3px_12px_rgba(0,0,0,0.45)] overflow-hidden transition-all"
-    :class="[isDragging ? 'opacity-50' : '', isDragOver ? 'ring-2 ring-primary/70 border-primary/70' : '']"
+    :class="[isMainSection ? 'border-l-4 border-l-blue-600 dark:border-l-blue-400' : '', isDragging ? 'opacity-50' : '', isDragOver ? 'ring-2 ring-primary/70 border-primary/70' : '']"
     @dragover="emit('section-drag-over', $event)"
     @dragleave="emit('section-drag-leave')"
     @drop="emit('section-drop', $event)"
   >
     <div
-      class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/80 bg-slate-100/95 px-3 py-2 text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_1px_2px_rgba(15,23,42,0.05)] dark:border-slate-700 dark:bg-slate-800/85 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_1px_2px_rgba(0,0,0,0.25)]"
+      class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_1px_2px_rgba(15,23,42,0.05)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_1px_2px_rgba(0,0,0,0.25)]"
+      :class="isMainSection ? 'border-blue-200/90 bg-blue-50/75 dark:border-blue-800/60 dark:bg-blue-950/35' : 'border-slate-300/80 bg-slate-100/95 dark:border-slate-700 dark:bg-slate-800/85'"
     >
       <div class="flex min-w-0 items-center gap-2">
         <button
@@ -1823,6 +1851,7 @@ function startResizeHeight(startEvent: PointerEvent) {
         </button>
         <span class="font-mono text-[11px] text-muted-foreground">#{{ section.statementIndex + 1 }}</span>
         <span class="font-semibold text-foreground truncate max-w-[280px]" :title="section.title">{{ section.title }}</span>
+        <span v-if="isMainSection" class="rounded border border-blue-500/35 bg-blue-600/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-blue-700 dark:border-blue-400/35 dark:bg-blue-400/15 dark:text-blue-300"> Main </span>
         <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums">
           {{ t("testSheet.rowCount", { count: section.workingRows.length }) }}
         </span>

@@ -59,7 +59,7 @@ import {
 } from "@/lib/testSheet/testSheetSalesforce";
 import { buildSearchEnginePaginatedRequest, isSearchEngineDatabaseType, parseSearchEngineRequest, projectSearchEngineResultWithSchema } from "@/lib/testSheet/testSheetSearchEngine";
 import type { ColumnInfo, ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
-import type { TestSheetActiveSelection, TestSheetCellStyle, TestSheetDiffRow, TestSheetImportPlan, TestSheetLinkedAnchorState, TestSheetSection, TestSheetSectionEditability, TestSheetSession, TestSheetViewMode, TestSheetVisualRange } from "@/types/testSheet";
+import type { TestSheetActiveSelection, TestSheetCellStyle, TestSheetDiffRow, TestSheetImportPlan, TestSheetLayoutPreset, TestSheetLinkedAnchorState, TestSheetSection, TestSheetSectionEditability, TestSheetSession, TestSheetViewMode, TestSheetVisualRange } from "@/types/testSheet";
 
 function cloneRows(rows: readonly CellValue[][]): CellValue[][] {
   return rows.map((row) => [...row]);
@@ -983,10 +983,102 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     const fromIdx = session.sections.findIndex((s) => s.id === fromSectionId);
     const toIdx = session.sections.findIndex((s) => s.id === toSectionId);
     if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+
+    // When a non-stack Snap Layout is active and either section occupies a slot,
+    // swap / replace slots directly so dropping any card or tab onto a slotted
+    // target gives immediate visual feedback.
+    if (session.layoutState && session.layoutState.preset !== "stack") {
+      const slots = session.layoutState.slots;
+      const entries = Object.entries(slots);
+      const fromSlotEntry = entries.find(([, id]) => id === fromSectionId);
+      const toSlotEntry = entries.find(([, id]) => id === toSectionId);
+      if (fromSlotEntry && toSlotEntry) {
+        slots[Number(fromSlotEntry[0])] = toSectionId;
+        slots[Number(toSlotEntry[0])] = fromSectionId;
+      } else if (toSlotEntry) {
+        slots[Number(toSlotEntry[0])] = fromSectionId;
+      } else if (fromSlotEntry) {
+        slots[Number(fromSlotEntry[0])] = toSectionId;
+      }
+      if (fromSlotEntry || toSlotEntry) {
+        // Also swap positions in `sections` so tab chip order mirrors the swap.
+        const temp = session.sections[fromIdx]!;
+        session.sections[fromIdx] = session.sections[toIdx]!;
+        session.sections[toIdx] = temp;
+        return;
+      }
+    }
+
     const [moved] = session.sections.splice(fromIdx, 1);
     if (moved) {
       session.sections.splice(toIdx, 0, moved);
     }
+  }
+
+  function assignSectionToLayoutSlot(sessionId: string, sectionId: string, preset: TestSheetLayoutPreset, slotIndex: number): void {
+    const session = sessions.value[sessionId];
+    if (!session) return;
+    if (preset === "stack") {
+      // Moving to stack resets the layout and moves the dragged section to the top if desired.
+      const idx = session.sections.findIndex((s) => s.id === sectionId);
+      if (idx > 0) {
+        const [moved] = session.sections.splice(idx, 1);
+        if (moved) session.sections.unshift(moved);
+      }
+      session.layoutState = { preset: "stack", slots: {} };
+      return;
+    }
+
+    const validIds = new Set(session.sections.map((s) => s.id));
+    if (!validIds.has(sectionId)) return;
+
+    const prevSlots = session.layoutState?.preset === preset ? { ...session.layoutState.slots } : {};
+    // Remove stale IDs and remove the dragged section from any previous slot.
+    const nextSlots: Record<number, string> = {};
+    for (const [k, v] of Object.entries(prevSlots)) {
+      const idx = Number(k);
+      if (validIds.has(v) && v !== sectionId) {
+        nextSlots[idx] = v;
+      }
+    }
+
+    if (preset === "left-1-right-all") {
+      // Slot 0 pins the left main section; every other section stacks in the right column.
+      if (slotIndex === 0) {
+        session.layoutState = { preset, slots: { 0: sectionId } };
+      } else {
+        const prevLeftId = session.layoutState?.preset === preset ? session.layoutState.slots[0] : undefined;
+        const leftId = prevLeftId && prevLeftId !== sectionId && validIds.has(prevLeftId) ? prevLeftId : session.sections.find((s) => s.id !== sectionId)?.id;
+        session.layoutState = {
+          preset,
+          slots: leftId ? { 0: leftId } : {},
+        };
+      }
+      return;
+    }
+
+    const slotCount = preset === "grid-2x2" ? 4 : preset === "left-1-right-2" ? 3 : 2;
+    nextSlots[slotIndex] = sectionId;
+
+    // Auto-fill remaining empty slots with unassigned sections in display order so the chosen layout immediately feels balanced.
+    const usedIds = new Set(Object.values(nextSlots));
+    for (let i = 0; i < slotCount; i += 1) {
+      if (!nextSlots[i]) {
+        const nextSec = session.sections.find((s) => !usedIds.has(s.id));
+        if (nextSec) {
+          nextSlots[i] = nextSec.id;
+          usedIds.add(nextSec.id);
+        }
+      }
+    }
+
+    session.layoutState = { preset, slots: nextSlots };
+  }
+
+  function resetSectionLayout(sessionId: string): void {
+    const session = sessions.value[sessionId];
+    if (!session) return;
+    session.layoutState = { preset: "stack", slots: {} };
   }
 
   function applyCellValueMutation(section: TestSheetSection, rowIndex: number, colIndex: number, value: CellValue): boolean {
@@ -3400,6 +3492,8 @@ export const useTestSheetStore = defineStore("testSheet", () => {
     setAllSectionsCollapsed,
     setSectionHeight,
     reorderSections,
+    assignSectionToLayoutSlot,
+    resetSectionLayout,
     setColumnWidth,
     setSectionCustomKeyColumns,
     sortSectionColumn,

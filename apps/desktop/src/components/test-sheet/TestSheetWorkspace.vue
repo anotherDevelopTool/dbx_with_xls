@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowLeft, Bookmark, ChevronsDownUp, ChevronsUpDown, Clock, DatabaseZap, FileCode2, FileSpreadsheet, FileText, GitCompareArrows, Link2, Loader2, Palette, PlayCircle, RotateCw, Tag, Unlink, Upload, X } from "@lucide/vue";
+import { ArrowLeft, Bookmark, ChevronsDownUp, ChevronsUpDown, Clock, DatabaseZap, FileCode2, FileSpreadsheet, FileText, GitCompareArrows, Link2, Loader2, Palette, PlayCircle, RotateCw, ShieldCheck, Tag, Unlink, Upload, X } from "@lucide/vue";
 import ExcelActionIcon from "@/components/icons/ExcelActionIcon.vue";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -15,13 +15,15 @@ import { computeLinkedRowsMap } from "@/lib/testSheet/testSheetRelations";
 import { buildDiffEvidenceHtml, buildDiffEvidenceMarkdown } from "@/lib/testSheet/testSheetDiffExport";
 import { isSalesforceDatabaseType } from "@/lib/testSheet/testSheetSalesforce";
 import TestSheetTableSection from "./TestSheetTableSection.vue";
+import TestSheetSnapLayoutBar, { type SnapLayoutSlotPreview } from "./TestSheetSnapLayoutBar.vue";
 import TestSheetDiffSection from "./TestSheetDiffSection.vue";
 import TestSheetChartView from "./TestSheetChartView.vue";
 import TestSheetImportPreviewDialog from "./TestSheetImportPreviewDialog.vue";
 import TestSheetSnapshotDialog from "./TestSheetSnapshotDialog.vue";
+import TestSheetAgentExportDialog from "./TestSheetAgentExportDialog.vue";
 import TestSheetFormatRibbon from "./TestSheetFormatRibbon.vue";
 import type { QueryTab } from "@/types/database";
-import type { TestSheetImportMode } from "@/types/testSheet";
+import type { TestSheetImportMode, TestSheetLayoutPreset, TestSheetSection } from "@/types/testSheet";
 
 const props = defineProps<{
   tab: QueryTab;
@@ -36,6 +38,7 @@ const testSheetStore = useTestSheetStore();
 const importDialogOpen = ref(false);
 const importDialogMode = ref<TestSheetImportMode>("changes");
 const snapshotDialogOpen = ref(false);
+const agentExportDialogOpen = ref(false);
 const onlyChangedDiff = ref(true);
 const showFormatRibbon = ref(false);
 const isExcelComExporting = ref(false);
@@ -187,10 +190,95 @@ function scrollToSection(sectionId: string) {
 
 const draggingSectionId = ref<string | null>(null);
 const dragOverSectionId = ref<string | null>(null);
+const hoveredSnapSlot = ref<SnapLayoutSlotPreview | null>(null);
+
+const hasDecomposedRelations = computed(() => Boolean(session.value?.sections.some((sec) => Boolean(sec.salesforceParentLink || sec.isSubqueryChild))));
+
+function isMainTableSection(sec: TestSheetSection): boolean {
+  const s = session.value;
+  if (!s) return false;
+  if (s.linkFilterOnly && s.linkedAnchor) {
+    return s.linkedAnchor.sectionId === sec.id;
+  }
+  return hasDecomposedRelations.value && !sec.salesforceParentLink && !sec.isSubqueryChild;
+}
+
+const activeLayoutPreset = computed<TestSheetLayoutPreset>(() => session.value?.layoutState?.preset ?? "stack");
+
+const slottedLayoutEntries = computed<Array<{ slotIndex: number; section: TestSheetSection }>>(() => {
+  const s = session.value;
+  if (!s || activeLayoutPreset.value === "stack") return [];
+  const slots = s.layoutState?.slots ?? {};
+  const byId = new Map(s.sections.map((sec) => [sec.id, sec]));
+  const maxSlots = activeLayoutPreset.value === "grid-2x2" ? 4 : activeLayoutPreset.value === "left-1-right-2" ? 3 : activeLayoutPreset.value === "left-1-right-all" ? 1 : 2;
+  const entries: Array<{ slotIndex: number; section: TestSheetSection }> = [];
+  for (let i = 0; i < maxSlots; i += 1) {
+    const id = slots[i];
+    if (!id) continue;
+    const sec = byId.get(id);
+    if (sec) entries.push({ slotIndex: i, section: sec });
+  }
+  return entries;
+});
+
+const unslottedSections = computed<TestSheetSection[]>(() => {
+  const s = session.value;
+  if (!s) return [];
+  if (activeLayoutPreset.value === "stack" || slottedLayoutEntries.value.length === 0) {
+    return s.sections;
+  }
+  const slottedIds = new Set(slottedLayoutEntries.value.map((e) => e.section.id));
+  return s.sections.filter((sec) => !slottedIds.has(sec.id));
+});
+
+const activeLayoutGridClass = computed(() => {
+  switch (activeLayoutPreset.value) {
+    case "split-50-50":
+      return "grid grid-cols-1 gap-3 lg:grid-cols-2 items-start";
+    case "split-66-33":
+      return "grid grid-cols-1 gap-3 lg:grid-cols-[2fr_1fr] items-start";
+    case "left-1-right-2":
+      return "grid grid-cols-1 gap-3 lg:grid-cols-2 items-start";
+    case "grid-2x2":
+      return "grid grid-cols-1 gap-3 lg:grid-cols-2 items-start";
+    default:
+      return "space-y-4";
+  }
+});
+
+function layoutSlotClass(slotIndex: number): string {
+  if (activeLayoutPreset.value === "left-1-right-2" && slotIndex === 0) {
+    return "min-w-0 lg:row-span-2";
+  }
+  return "min-w-0";
+}
+
+function ghostPreviewRectClass(preview: SnapLayoutSlotPreview): string {
+  switch (preview.preset) {
+    case "stack":
+      return "inset-4";
+    case "split-50-50":
+      return preview.slotIndex === 0 ? "top-4 bottom-4 left-4 right-[calc(50%+0.375rem)]" : "top-4 bottom-4 left-[calc(50%+0.375rem)] right-4";
+    case "split-66-33":
+      return preview.slotIndex === 0 ? "top-4 bottom-4 left-4 right-[calc(33.333%+0.375rem)]" : "top-4 bottom-4 left-[calc(66.666%+0.375rem)] right-4";
+    case "left-1-right-2":
+      if (preview.slotIndex === 0) return "top-4 bottom-4 left-4 right-[calc(50%+0.375rem)]";
+      if (preview.slotIndex === 1) return "top-4 bottom-[calc(50%+0.375rem)] left-[calc(50%+0.375rem)] right-4";
+      return "top-[calc(50%+0.375rem)] bottom-4 left-[calc(50%+0.375rem)] right-4";
+    case "left-1-right-all":
+      return preview.slotIndex === 0 ? "top-4 bottom-4 left-4 right-[calc(50%+0.375rem)]" : "top-4 bottom-4 left-[calc(50%+0.375rem)] right-4";
+    case "grid-2x2":
+      if (preview.slotIndex === 0) return "top-4 bottom-[calc(50%+0.375rem)] left-4 right-[calc(50%+0.375rem)]";
+      if (preview.slotIndex === 1) return "top-4 bottom-[calc(50%+0.375rem)] left-[calc(50%+0.375rem)] right-4";
+      if (preview.slotIndex === 2) return "top-[calc(50%+0.375rem)] bottom-4 left-4 right-[calc(50%+0.375rem)]";
+      return "top-[calc(50%+0.375rem)] bottom-4 left-[calc(50%+0.375rem)] right-4";
+  }
+}
 
 function handleSectionDragStart(sectionId: string, event: DragEvent) {
   draggingSectionId.value = sectionId;
   dragOverSectionId.value = sectionId;
+  hoveredSnapSlot.value = null;
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("text/plain", sectionId);
@@ -200,6 +288,7 @@ function handleSectionDragStart(sectionId: string, event: DragEvent) {
 function handleSectionDragOver(sectionId: string, event: DragEvent) {
   if (!draggingSectionId.value) return;
   event.preventDefault();
+  hoveredSnapSlot.value = null;
   if (event.dataTransfer) {
     event.dataTransfer.dropEffect = "move";
   }
@@ -219,13 +308,24 @@ function handleSectionDrop(targetSectionId: string, event: DragEvent) {
   const fromId = draggingSectionId.value ?? event.dataTransfer?.getData("text/plain") ?? null;
   draggingSectionId.value = null;
   dragOverSectionId.value = null;
+  hoveredSnapSlot.value = null;
   if (!session.value || !fromId || fromId === targetSectionId) return;
   testSheetStore.reorderSections(session.value.id, fromId, targetSectionId);
+}
+
+function handleSnapLayoutDrop(slot: SnapLayoutSlotPreview, event: DragEvent) {
+  const fromId = draggingSectionId.value ?? event.dataTransfer?.getData("text/plain") ?? null;
+  draggingSectionId.value = null;
+  dragOverSectionId.value = null;
+  hoveredSnapSlot.value = null;
+  if (!session.value || !fromId) return;
+  testSheetStore.assignSectionToLayoutSlot(session.value.id, fromId, slot.preset, slot.slotIndex);
 }
 
 function handleSectionDragEnd() {
   draggingSectionId.value = null;
   dragOverSectionId.value = null;
+  hoveredSnapSlot.value = null;
 }
 
 async function jumpToSheetSection(sectionId: string) {
@@ -361,7 +461,11 @@ async function handleReadFromExcelCom() {
                 type="button"
                 draggable="true"
                 class="inline-flex cursor-grab items-center gap-1 rounded border bg-background px-2 py-0.5 text-[11px] hover:bg-muted active:cursor-grabbing transition-all"
-                :class="[draggingSectionId === sec.id ? 'opacity-45' : '', dragOverSectionId === sec.id && draggingSectionId && draggingSectionId !== sec.id ? 'ring-2 ring-primary/70 border-primary/70 bg-primary/10' : '']"
+                :class="[
+                  draggingSectionId === sec.id ? 'opacity-45' : '',
+                  dragOverSectionId === sec.id && draggingSectionId && draggingSectionId !== sec.id ? 'ring-2 ring-primary/70 border-primary/70 bg-primary/10' : '',
+                  isMainTableSection(sec) ? 'border-blue-400/80 bg-blue-50/70 dark:border-blue-500/60 dark:bg-blue-950/35' : '',
+                ]"
                 @click="scrollToSection(sec.id)"
                 @dragstart="handleSectionDragStart(sec.id, $event)"
                 @dragover="handleSectionDragOver(sec.id, $event)"
@@ -369,24 +473,35 @@ async function handleReadFromExcelCom() {
                 @drop="handleSectionDrop(sec.id, $event)"
                 @dragend="handleSectionDragEnd"
               >
+                <span v-if="isMainTableSection(sec)" class="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600 dark:bg-blue-400" />
                 <span class="font-mono text-muted-foreground">#{{ sec.statementIndex + 1 }}</span>
-                <span class="font-medium">{{ sec.title }}</span>
+                <span :class="isMainTableSection(sec) ? 'font-semibold text-blue-900 dark:text-blue-100' : 'font-medium'">{{ sec.title }}</span>
                 <span v-if="sectionChangeCounts(sec).total > 0" class="rounded bg-amber-500/20 px-1 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
                   {{ sectionChangeCounts(sec).total }}
                 </span>
               </button>
+              <button
+                v-if="activeLayoutPreset !== 'stack'"
+                type="button"
+                class="inline-flex items-center gap-1 rounded border border-sky-400/70 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800 hover:bg-sky-100 dark:border-sky-500/60 dark:bg-sky-500/20 dark:text-sky-200 dark:hover:bg-sky-500/30 transition-colors"
+                title="Reset layout to single-column stack"
+                @click="testSheetStore.resetSectionLayout(session.id)"
+              >
+                <X class="h-3 w-3" />
+                Reset Layout
+              </button>
             </div>
           </div>
 
-          <!-- Top-Right: Excel-Style Ribbon Toolbox -->
-          <div class="flex max-w-full shrink-0 flex-wrap items-stretch justify-end gap-1 overflow-visible py-0.5">
+          <!-- Top-Right: Compact 2-Row Excel-Style Ribbon Toolbox -->
+          <div class="flex max-w-full shrink-0 flex-nowrap items-stretch justify-end gap-0.5 overflow-x-auto">
             <!-- Group 1: View & Pagination -->
-            <div class="flex flex-col justify-between border-r border-slate-200/90 pr-2.5 dark:border-slate-800">
-              <div class="flex flex-col gap-1 py-0.5">
-                <div class="flex h-6 items-center rounded border border-blue-200/80 bg-blue-50/70 p-0.5 text-[11px] dark:border-blue-800/50 dark:bg-blue-950/35">
+            <div class="flex flex-col justify-between border-r border-slate-200/90 pr-1.5 dark:border-slate-800">
+              <div class="flex flex-col gap-0.5">
+                <div class="flex h-5 items-center rounded border border-blue-200/80 bg-blue-50/70 p-0.5 text-[10px] dark:border-blue-800/50 dark:bg-blue-950/35">
                   <button
                     type="button"
-                    class="h-5 rounded px-2 font-medium transition-colors"
+                    class="h-4 rounded px-1.5 font-medium leading-none transition-colors"
                     :class="session.viewMode === 'sheet' ? 'bg-blue-600 text-white shadow-xs dark:bg-blue-500' : 'text-blue-700 hover:bg-blue-100/70 dark:text-blue-200 dark:hover:bg-blue-900/40'"
                     @click="testSheetStore.setViewMode(session.id, 'sheet')"
                   >
@@ -394,7 +509,7 @@ async function handleReadFromExcelCom() {
                   </button>
                   <button
                     type="button"
-                    class="h-5 rounded px-2 font-medium transition-colors"
+                    class="h-4 rounded px-1.5 font-medium leading-none transition-colors"
                     :class="session.viewMode === 'diff' ? 'bg-blue-600 text-white shadow-xs dark:bg-blue-500' : 'text-blue-700 hover:bg-blue-100/70 dark:text-blue-200 dark:hover:bg-blue-900/40'"
                     @click="testSheetStore.setViewMode(session.id, 'diff')"
                   >
@@ -408,213 +523,217 @@ async function handleReadFromExcelCom() {
                   </select>
                 </div>
               </div>
-              <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
+              <div class="mt-0.5 text-center text-[9px] leading-none text-muted-foreground select-none">
                 {{ t("testSheet.ribbonGroupViewPage") }}
               </div>
             </div>
 
             <!-- Group 2: DB Sync -->
-            <div class="flex flex-col justify-between border-r border-slate-200/90 px-2 dark:border-slate-800">
-              <div class="flex items-center gap-1">
+            <div class="flex flex-col justify-between border-r border-slate-200/90 px-1.5 dark:border-slate-800">
+              <div class="flex items-center gap-0.5">
                 <button
                   type="button"
-                  class="relative flex h-12 min-w-[52px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium transition-colors disabled:opacity-40"
+                  class="relative flex h-10 min-w-[44px] flex-col items-center justify-center gap-0.5 rounded px-1 text-[10px] font-medium transition-colors disabled:opacity-40"
                   :class="totalChanges > 0 ? 'text-blue-700 hover:bg-blue-50 dark:text-blue-300 dark:hover:bg-blue-950/40' : 'text-muted-foreground'"
                   :title="t('testSheet.workspaceImportTooltip')"
                   :aria-label="t('testSheet.workspaceImportButton')"
                   :disabled="totalChanges === 0 || session.isImporting || session.isExporting"
                   @click="openApplyDialog('changes')"
                 >
-                  <Upload class="h-4 w-4" />
+                  <Upload class="h-3.5 w-3.5" />
                   <span class="leading-none">{{ t("testSheet.ribbonCommitChanges") }}</span>
-                  <span v-if="totalChanges > 0" class="absolute top-0.5 right-0.5 rounded-full bg-blue-600 px-1 text-[9px] leading-tight text-white tabular-nums">{{ totalChanges }}</span>
+                  <span v-if="totalChanges > 0" class="absolute top-0 right-0 rounded-full bg-blue-600 px-1 text-[9px] leading-tight text-white tabular-nums">{{ totalChanges }}</span>
                 </button>
                 <button
                   type="button"
-                  class="relative flex h-12 min-w-[52px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium transition-colors disabled:opacity-40"
+                  class="relative flex h-10 min-w-[44px] flex-col items-center justify-center gap-0.5 rounded px-1 text-[10px] font-medium transition-colors disabled:opacity-40"
                   :class="totalFullSyncRows > 0 ? 'text-sky-700 hover:bg-sky-50 dark:text-sky-300 dark:hover:bg-sky-950/40' : 'text-muted-foreground'"
                   :title="t('testSheet.workspaceFullSyncTooltip')"
                   :aria-label="t('testSheet.workspaceFullSyncButton')"
                   :disabled="totalFullSyncRows === 0 || session.isImporting || session.isExporting"
                   @click="openApplyDialog('full-sync')"
                 >
-                  <DatabaseZap class="h-4 w-4" />
+                  <DatabaseZap class="h-3.5 w-3.5" />
                   <span class="leading-none">{{ t("testSheet.ribbonFullSync") }}</span>
-                  <span v-if="totalFullSyncRows > 0" class="absolute top-0.5 right-0.5 rounded-full bg-sky-600 px-1 text-[9px] leading-tight text-white tabular-nums">{{ totalFullSyncRows }}</span>
+                  <span v-if="totalFullSyncRows > 0" class="absolute top-0 right-0 rounded-full bg-sky-600 px-1 text-[9px] leading-tight text-white tabular-nums">{{ totalFullSyncRows }}</span>
                 </button>
               </div>
-              <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
+              <div class="mt-0.5 text-center text-[9px] leading-none text-muted-foreground select-none">
                 {{ t("testSheet.ribbonGroupDbSync") }}
               </div>
             </div>
 
             <!-- Group 3: Compare & Refresh -->
-            <div class="flex flex-col justify-between border-r border-slate-200/90 px-2 dark:border-slate-800">
-              <div class="flex items-center gap-1">
+            <div class="flex flex-col justify-between border-r border-slate-200/90 px-1.5 dark:border-slate-800">
+              <div class="flex items-center gap-0.5">
                 <button
                   type="button"
-                  class="flex h-12 min-w-[48px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-40 dark:text-blue-300 dark:hover:bg-blue-950/40 transition-colors"
+                  class="flex h-10 min-w-[42px] flex-col items-center justify-center gap-0.5 rounded px-1 text-[10px] font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-40 dark:text-blue-300 dark:hover:bg-blue-950/40 transition-colors"
                   :title="t('testSheet.workspaceDiffTooltip')"
                   :aria-label="t('testSheet.workspaceDiffButton')"
                   :disabled="session.isDiffing || session.isExporting"
                   @click="handleDiff"
                 >
-                  <Loader2 v-if="session.isDiffing" class="h-4 w-4 animate-spin" />
-                  <GitCompareArrows v-else class="h-4 w-4" />
+                  <Loader2 v-if="session.isDiffing" class="h-3.5 w-3.5 animate-spin" />
+                  <GitCompareArrows v-else class="h-3.5 w-3.5" />
                   <span class="leading-none">{{ t("testSheet.ribbonDiffDb") }}</span>
                 </button>
                 <button
                   type="button"
-                  class="flex h-12 min-w-[48px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-40 dark:text-blue-300 dark:hover:bg-blue-950/40 transition-colors"
+                  class="flex h-10 min-w-[42px] flex-col items-center justify-center gap-0.5 rounded px-1 text-[10px] font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-40 dark:text-blue-300 dark:hover:bg-blue-950/40 transition-colors"
                   :title="t('testSheet.reExportTooltip')"
                   :aria-label="t('testSheet.reExport')"
                   :disabled="session.isExporting"
                   @click="handleReExport"
                 >
-                  <Loader2 v-if="session.isExporting" class="h-4 w-4 animate-spin" />
-                  <RotateCw v-else class="h-4 w-4" />
+                  <Loader2 v-if="session.isExporting" class="h-3.5 w-3.5 animate-spin" />
+                  <RotateCw v-else class="h-3.5 w-3.5" />
                   <span class="leading-none">{{ t("testSheet.ribbonReExport") }}</span>
                 </button>
                 <button
                   type="button"
-                  class="flex h-12 min-w-[52px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-violet-700 hover:bg-violet-50 disabled:opacity-40 dark:text-violet-300 dark:hover:bg-violet-950/40 transition-colors"
+                  class="flex h-10 min-w-[44px] flex-col items-center justify-center gap-0.5 rounded px-1 text-[10px] font-medium text-violet-700 hover:bg-violet-50 disabled:opacity-40 dark:text-violet-300 dark:hover:bg-violet-950/40 transition-colors"
                   :title="t('testSheet.snapshotDialogTitle')"
                   :disabled="session.isExporting"
                   @click="snapshotDialogOpen = true"
                 >
-                  <Bookmark class="h-4 w-4" />
+                  <Bookmark class="h-3.5 w-3.5" />
                   <span class="leading-none">{{ t("testSheet.ribbonSnapshots") }}</span>
                 </button>
                 <button
                   type="button"
-                  class="flex h-12 min-w-[52px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-40 dark:text-indigo-300 dark:hover:bg-indigo-950/40 transition-colors"
+                  class="flex h-10 min-w-[42px] flex-col items-center justify-center gap-0.5 rounded px-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-40 dark:text-emerald-300 dark:hover:bg-emerald-950/40 transition-colors"
+                  title="Copy masked data & schema for Agent"
+                  :disabled="session.isExporting || session.sections.length === 0"
+                  @click="agentExportDialogOpen = true"
+                >
+                  <ShieldCheck class="h-3.5 w-3.5" />
+                  <span class="leading-none">Agent</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex h-10 min-w-[44px] flex-col items-center justify-center gap-0.5 rounded px-1 text-[10px] font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-40 dark:text-indigo-300 dark:hover:bg-indigo-950/40 transition-colors"
                   :title="t('testSheet.verifySourceSqlTooltip')"
                   :disabled="session.verifyResult?.loading || session.isExporting"
                   @click="testSheetStore.verifySourceSql(session.id)"
                 >
-                  <Loader2 v-if="session.verifyResult?.loading" class="h-4 w-4 animate-spin" />
-                  <PlayCircle v-else class="h-4 w-4" />
+                  <Loader2 v-if="session.verifyResult?.loading" class="h-3.5 w-3.5 animate-spin" />
+                  <PlayCircle v-else class="h-3.5 w-3.5" />
                   <span class="leading-none">{{ t("testSheet.ribbonVerifySql") }}</span>
                 </button>
               </div>
-              <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
+              <div class="mt-0.5 text-center text-[9px] leading-none text-muted-foreground select-none">
                 {{ t("testSheet.ribbonGroupCompareRefresh") }}
               </div>
             </div>
 
-            <!-- Group 4: Display & View Tools -->
-            <div class="flex flex-col justify-between border-r border-slate-200/90 px-2 dark:border-slate-800">
-              <div class="flex items-center gap-1.5">
-                <div class="flex flex-col gap-0.5">
-                  <button
-                    type="button"
-                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors"
-                    :class="showFormatRibbon ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
-                    :title="showFormatRibbon ? t('testSheet.hideFormatRibbonTooltip') : t('testSheet.showFormatRibbonTooltip')"
-                    :aria-label="t('testSheet.formatRibbonToggle')"
-                    :aria-pressed="showFormatRibbon"
-                    @click="showFormatRibbon = !showFormatRibbon"
-                  >
-                    <Palette class="h-3.5 w-3.5" />
-                    <span>{{ t("testSheet.ribbonFormatBar") }}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors"
-                    :class="showCodeCommentLabels ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
-                    :title="t('testSheet.showCodeMeaningsTooltip')"
-                    :aria-label="t('testSheet.showCodeMeanings')"
-                    :aria-pressed="showCodeCommentLabels"
-                    @click="showCodeCommentLabels = !showCodeCommentLabels"
-                  >
-                    <Tag class="h-3.5 w-3.5" />
-                    <span>{{ t("testSheet.showCodeMeanings") }}</span>
-                  </button>
-                </div>
-                <div class="flex flex-col gap-0.5">
-                  <button
-                    type="button"
-                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors"
-                    :class="showRelativeTimeHints ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
-                    :title="t('testSheet.showRelativeTimeHintsTooltip')"
-                    :aria-label="t('testSheet.showRelativeTimeHints')"
-                    :aria-pressed="showRelativeTimeHints"
-                    @click="showRelativeTimeHints = !showRelativeTimeHints"
-                  >
-                    <Clock class="h-3.5 w-3.5" />
-                    <span>{{ t("testSheet.showRelativeTimeHints") }}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors"
-                    :class="session.viewMode === 'chart' ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
-                    :title="t('testSheet.chartTimelineTitle')"
-                    :aria-label="t('testSheet.chartView')"
-                    :aria-pressed="session.viewMode === 'chart'"
-                    @click="testSheetStore.setViewMode(session.id, session.viewMode === 'chart' ? 'sheet' : 'chart')"
-                  >
-                    <Clock class="h-3.5 w-3.5" />
-                    <span>{{ t("testSheet.chartView") }}</span>
-                  </button>
-                  <button
-                    v-if="isSalesforceDatabaseType(session.databaseType)"
-                    type="button"
-                    class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors"
-                    :class="session.salesforceQueryAll ? 'bg-amber-100/90 text-amber-800 font-medium dark:bg-amber-900/50 dark:text-amber-200' : 'text-foreground hover:bg-muted'"
-                    title="Include soft-deleted and archived Salesforce records (/queryAll)"
-                    :aria-pressed="Boolean(session.salesforceQueryAll)"
-                    :disabled="session.isExporting"
-                    @click="testSheetStore.toggleSalesforceQueryAll(session.id)"
-                  >
-                    <DatabaseZap class="h-3.5 w-3.5" />
-                    <span>queryAll</span>
-                  </button>
-                </div>
-                <div class="flex flex-col gap-0.5">
-                  <button type="button" class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted transition-colors" :title="t('testSheet.expandAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, false)">
-                    <ChevronsUpDown class="h-3.5 w-3.5" />
-                    <span>{{ t("testSheet.ribbonExpandAll") }}</span>
-                  </button>
-                  <button type="button" class="inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[11px] text-foreground hover:bg-muted transition-colors" :title="t('testSheet.collapseAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, true)">
-                    <ChevronsDownUp class="h-3.5 w-3.5" />
-                    <span>{{ t("testSheet.ribbonCollapseAll") }}</span>
-                  </button>
-                </div>
+            <!-- Group 4: Display & View Tools (strictly 2 rows) -->
+            <div class="flex flex-col justify-between border-r border-slate-200/90 px-1.5 dark:border-slate-800">
+              <div class="grid grid-flow-col grid-rows-2 gap-x-1 gap-y-0.5">
+                <button
+                  type="button"
+                  class="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] whitespace-nowrap transition-colors"
+                  :class="showFormatRibbon ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
+                  :title="showFormatRibbon ? t('testSheet.hideFormatRibbonTooltip') : t('testSheet.showFormatRibbonTooltip')"
+                  :aria-label="t('testSheet.formatRibbonToggle')"
+                  :aria-pressed="showFormatRibbon"
+                  @click="showFormatRibbon = !showFormatRibbon"
+                >
+                  <Palette class="h-3 w-3" />
+                  <span>{{ t("testSheet.ribbonFormatBar") }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] whitespace-nowrap transition-colors"
+                  :class="showCodeCommentLabels ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
+                  :title="t('testSheet.showCodeMeaningsTooltip')"
+                  :aria-label="t('testSheet.showCodeMeanings')"
+                  :aria-pressed="showCodeCommentLabels"
+                  @click="showCodeCommentLabels = !showCodeCommentLabels"
+                >
+                  <Tag class="h-3 w-3" />
+                  <span>{{ t("testSheet.showCodeMeanings") }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] whitespace-nowrap transition-colors"
+                  :class="showRelativeTimeHints ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
+                  :title="t('testSheet.showRelativeTimeHintsTooltip')"
+                  :aria-label="t('testSheet.showRelativeTimeHints')"
+                  :aria-pressed="showRelativeTimeHints"
+                  @click="showRelativeTimeHints = !showRelativeTimeHints"
+                >
+                  <Clock class="h-3 w-3" />
+                  <span>{{ t("testSheet.showRelativeTimeHints") }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] whitespace-nowrap transition-colors"
+                  :class="session.viewMode === 'chart' ? 'bg-blue-100/90 text-blue-700 font-medium dark:bg-blue-900/50 dark:text-blue-200' : 'text-foreground hover:bg-muted'"
+                  :title="t('testSheet.chartTimelineTitle')"
+                  :aria-label="t('testSheet.chartView')"
+                  :aria-pressed="session.viewMode === 'chart'"
+                  @click="testSheetStore.setViewMode(session.id, session.viewMode === 'chart' ? 'sheet' : 'chart')"
+                >
+                  <Clock class="h-3 w-3" />
+                  <span>{{ t("testSheet.chartView") }}</span>
+                </button>
+                <button type="button" class="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] whitespace-nowrap text-foreground hover:bg-muted transition-colors" :title="t('testSheet.expandAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, false)">
+                  <ChevronsUpDown class="h-3 w-3" />
+                  <span>{{ t("testSheet.ribbonExpandAll") }}</span>
+                </button>
+                <button type="button" class="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] whitespace-nowrap text-foreground hover:bg-muted transition-colors" :title="t('testSheet.collapseAll')" @click="testSheetStore.setAllSectionsCollapsed(session.id, true)">
+                  <ChevronsDownUp class="h-3 w-3" />
+                  <span>{{ t("testSheet.ribbonCollapseAll") }}</span>
+                </button>
+                <button
+                  v-if="isSalesforceDatabaseType(session.databaseType)"
+                  type="button"
+                  class="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] whitespace-nowrap transition-colors"
+                  :class="session.salesforceQueryAll ? 'bg-amber-100/90 text-amber-800 font-medium dark:bg-amber-900/50 dark:text-amber-200' : 'text-foreground hover:bg-muted'"
+                  title="Include soft-deleted and archived Salesforce records (/queryAll)"
+                  :aria-pressed="Boolean(session.salesforceQueryAll)"
+                  :disabled="session.isExporting"
+                  @click="testSheetStore.toggleSalesforceQueryAll(session.id)"
+                >
+                  <DatabaseZap class="h-3 w-3" />
+                  <span>queryAll</span>
+                </button>
               </div>
-              <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
+              <div class="mt-0.5 text-center text-[9px] leading-none text-muted-foreground select-none">
                 {{ t("testSheet.ribbonGroupDisplay") }}
               </div>
             </div>
 
             <!-- Group 5: Excel Interop (Far Right) -->
-            <div class="flex flex-col justify-between pl-2">
-              <div class="flex items-center gap-1">
+            <div class="flex flex-col justify-between pl-1.5">
+              <div class="flex items-center gap-0.5">
                 <button
                   type="button"
-                  class="flex h-12 min-w-[50px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-40 dark:text-emerald-300 dark:hover:bg-emerald-950/40 transition-colors"
+                  class="flex h-10 min-w-[44px] flex-col items-center justify-center gap-0.5 rounded px-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-40 dark:text-emerald-300 dark:hover:bg-emerald-950/40 transition-colors"
                   :title="t('testSheet.excelComExportTooltip')"
                   :aria-label="t('testSheet.excelComExportButton')"
                   :disabled="isExcelComExporting || isExcelComReading || session.isExporting"
                   @click="handleExportToExcelCom"
                 >
-                  <Loader2 v-if="isExcelComExporting" class="h-4 w-4 animate-spin" />
-                  <ExcelActionIcon v-else direction="export" class="h-4 w-4" />
+                  <Loader2 v-if="isExcelComExporting" class="h-3.5 w-3.5 animate-spin" />
+                  <ExcelActionIcon v-else direction="export" class="h-3.5 w-3.5" />
                   <span class="leading-none">{{ t("testSheet.ribbonExportExcel") }}</span>
                 </button>
                 <button
                   type="button"
-                  class="flex h-12 min-w-[50px] flex-col items-center justify-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-40 dark:text-emerald-300 dark:hover:bg-emerald-950/40 transition-colors"
+                  class="flex h-10 min-w-[44px] flex-col items-center justify-center gap-0.5 rounded px-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-40 dark:text-emerald-300 dark:hover:bg-emerald-950/40 transition-colors"
                   :title="t('testSheet.excelComReadTooltip')"
                   :aria-label="t('testSheet.excelComReadButton')"
                   :disabled="isExcelComReading || isExcelComExporting || session.isExporting"
                   @click="handleReadFromExcelCom"
                 >
-                  <Loader2 v-if="isExcelComReading" class="h-4 w-4 animate-spin" />
-                  <ExcelActionIcon v-else direction="import" class="h-4 w-4" />
+                  <Loader2 v-if="isExcelComReading" class="h-3.5 w-3.5 animate-spin" />
+                  <ExcelActionIcon v-else direction="import" class="h-3.5 w-3.5" />
                   <span class="leading-none">{{ t("testSheet.ribbonReadExcel") }}</span>
                 </button>
               </div>
-              <div class="mt-1 text-center text-[10px] leading-none text-muted-foreground select-none">
+              <div class="mt-0.5 text-center text-[9px] leading-none text-muted-foreground select-none">
                 {{ t("testSheet.ribbonGroupExcel") }}
               </div>
             </div>
@@ -697,7 +816,15 @@ async function handleReadFromExcelCom() {
 
       <TestSheetFormatRibbon v-if="session.viewMode === 'sheet' && showFormatRibbon" :session="session" />
 
-      <div ref="sectionsContainerRef" class="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-4">
+      <TestSheetSnapLayoutBar :visible="session.viewMode === 'sheet' && Boolean(draggingSectionId)" :active-preset="activeLayoutPreset" :hovered-slot="hoveredSnapSlot" @preview-slot="hoveredSnapSlot = $event" @drop-slot="handleSnapLayoutDrop" />
+
+      <div ref="sectionsContainerRef" class="relative flex-1 min-h-0 overflow-y-auto p-3.5 space-y-4">
+        <Transition enter-active-class="transition duration-120 ease-out" enter-from-class="opacity-0 scale-98" enter-to-class="opacity-100 scale-100" leave-active-class="transition duration-100 ease-in" leave-from-class="opacity-100 scale-100" leave-to-class="opacity-0 scale-98">
+          <div v-if="session.viewMode === 'sheet' && draggingSectionId && hoveredSnapSlot" class="pointer-events-none fixed inset-x-0 bottom-0 top-28 z-40">
+            <div class="absolute rounded-xl border-2 border-sky-500/80 bg-sky-500/15 shadow-[0_0_24px_rgba(14,165,233,0.25)] backdrop-blur-[1px] transition-all duration-150" :class="ghostPreviewRectClass(hoveredSnapSlot)" />
+          </div>
+        </Transition>
+
         <template v-if="session.viewMode === 'sheet'">
           <div v-if="session.exportCancelled" class="flex items-center justify-between gap-2 rounded-md border border-amber-300/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-200">
             <span>{{ t("testSheet.exportCancelledNotice", { count: session.sections.length }) }}</span>
@@ -705,22 +832,84 @@ async function handleReadFromExcelCom() {
               {{ t("testSheet.reExport") }}
             </Button>
           </div>
-          <TestSheetTableSection
-            v-for="sec in session.sections"
-            :key="sec.id"
-            :session-id="session.id"
-            :section="sec"
-            :linked-rows="linkedRowsMap[sec.id]"
-            :link-filter-only="Boolean(session.linkFilterOnly && session.linkedAnchor)"
-            :is-link-anchor-section="session.linkedAnchor?.sectionId === sec.id"
-            :is-dragging="draggingSectionId === sec.id"
-            :is-drag-over="dragOverSectionId === sec.id && Boolean(draggingSectionId) && draggingSectionId !== sec.id"
-            @section-drag-start="handleSectionDragStart(sec.id, $event)"
-            @section-drag-over="handleSectionDragOver(sec.id, $event)"
-            @section-drag-leave="handleSectionDragLeave(sec.id)"
-            @section-drop="handleSectionDrop(sec.id, $event)"
-            @section-drag-end="handleSectionDragEnd"
-          />
+          <div v-if="activeLayoutPreset === 'left-1-right-all' && slottedLayoutEntries.length > 0" class="grid grid-cols-1 gap-3 lg:grid-cols-2 items-start">
+            <div class="min-w-0">
+              <TestSheetTableSection
+                :session-id="session.id"
+                :section="slottedLayoutEntries[0]!.section"
+                :linked-rows="linkedRowsMap[slottedLayoutEntries[0]!.section.id]"
+                :link-filter-only="Boolean(session.linkFilterOnly && session.linkedAnchor)"
+                :is-link-anchor-section="session.linkedAnchor?.sectionId === slottedLayoutEntries[0]!.section.id"
+                :is-main-section="isMainTableSection(slottedLayoutEntries[0]!.section)"
+                :is-dragging="draggingSectionId === slottedLayoutEntries[0]!.section.id"
+                :is-drag-over="dragOverSectionId === slottedLayoutEntries[0]!.section.id && Boolean(draggingSectionId) && draggingSectionId !== slottedLayoutEntries[0]!.section.id"
+                @section-drag-start="handleSectionDragStart(slottedLayoutEntries[0]!.section.id, $event)"
+                @section-drag-over="handleSectionDragOver(slottedLayoutEntries[0]!.section.id, $event)"
+                @section-drag-leave="handleSectionDragLeave(slottedLayoutEntries[0]!.section.id)"
+                @section-drop="handleSectionDrop(slottedLayoutEntries[0]!.section.id, $event)"
+                @section-drag-end="handleSectionDragEnd"
+              />
+            </div>
+            <div v-if="unslottedSections.length > 0" class="min-w-0 space-y-4">
+              <TestSheetTableSection
+                v-for="sec in unslottedSections"
+                :key="sec.id"
+                :session-id="session.id"
+                :section="sec"
+                :linked-rows="linkedRowsMap[sec.id]"
+                :link-filter-only="Boolean(session.linkFilterOnly && session.linkedAnchor)"
+                :is-link-anchor-section="session.linkedAnchor?.sectionId === sec.id"
+                :is-main-section="isMainTableSection(sec)"
+                :is-dragging="draggingSectionId === sec.id"
+                :is-drag-over="dragOverSectionId === sec.id && Boolean(draggingSectionId) && draggingSectionId !== sec.id"
+                @section-drag-start="handleSectionDragStart(sec.id, $event)"
+                @section-drag-over="handleSectionDragOver(sec.id, $event)"
+                @section-drag-leave="handleSectionDragLeave(sec.id)"
+                @section-drop="handleSectionDrop(sec.id, $event)"
+                @section-drag-end="handleSectionDragEnd"
+              />
+            </div>
+          </div>
+          <template v-else>
+            <div v-if="activeLayoutPreset !== 'stack' && slottedLayoutEntries.length > 0" :class="activeLayoutGridClass">
+              <div v-for="entry in slottedLayoutEntries" :key="entry.section.id" :class="layoutSlotClass(entry.slotIndex)">
+                <TestSheetTableSection
+                  :session-id="session.id"
+                  :section="entry.section"
+                  :linked-rows="linkedRowsMap[entry.section.id]"
+                  :link-filter-only="Boolean(session.linkFilterOnly && session.linkedAnchor)"
+                  :is-link-anchor-section="session.linkedAnchor?.sectionId === entry.section.id"
+                  :is-main-section="isMainTableSection(entry.section)"
+                  :is-dragging="draggingSectionId === entry.section.id"
+                  :is-drag-over="dragOverSectionId === entry.section.id && Boolean(draggingSectionId) && draggingSectionId !== entry.section.id"
+                  @section-drag-start="handleSectionDragStart(entry.section.id, $event)"
+                  @section-drag-over="handleSectionDragOver(entry.section.id, $event)"
+                  @section-drag-leave="handleSectionDragLeave(entry.section.id)"
+                  @section-drop="handleSectionDrop(entry.section.id, $event)"
+                  @section-drag-end="handleSectionDragEnd"
+                />
+              </div>
+            </div>
+            <div v-if="unslottedSections.length > 0" class="space-y-4">
+              <TestSheetTableSection
+                v-for="sec in unslottedSections"
+                :key="sec.id"
+                :session-id="session.id"
+                :section="sec"
+                :linked-rows="linkedRowsMap[sec.id]"
+                :link-filter-only="Boolean(session.linkFilterOnly && session.linkedAnchor)"
+                :is-link-anchor-section="session.linkedAnchor?.sectionId === sec.id"
+                :is-main-section="isMainTableSection(sec)"
+                :is-dragging="draggingSectionId === sec.id"
+                :is-drag-over="dragOverSectionId === sec.id && Boolean(draggingSectionId) && draggingSectionId !== sec.id"
+                @section-drag-start="handleSectionDragStart(sec.id, $event)"
+                @section-drag-over="handleSectionDragOver(sec.id, $event)"
+                @section-drag-leave="handleSectionDragLeave(sec.id)"
+                @section-drop="handleSectionDrop(sec.id, $event)"
+                @section-drag-end="handleSectionDragEnd"
+              />
+            </div>
+          </template>
         </template>
 
         <template v-else-if="session.viewMode === 'chart'">
@@ -789,6 +978,7 @@ async function handleReadFromExcelCom() {
 
       <TestSheetImportPreviewDialog v-model:open="importDialogOpen" :session="session" :mode="importDialogMode" />
       <TestSheetSnapshotDialog v-model:open="snapshotDialogOpen" :session="session" />
+      <TestSheetAgentExportDialog v-model:open="agentExportDialogOpen" :session="session" :linked-rows-map="linkedRowsMap" />
     </template>
   </div>
 </template>

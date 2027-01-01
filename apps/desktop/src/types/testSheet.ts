@@ -208,6 +208,8 @@ export interface TestSheetSession {
   linkFilterOnly?: boolean;
   /** Salesforce only: when true, queries route to `/queryAll` to include soft-deleted / archived records. */
   salesforceQueryAll?: boolean;
+  /** Optional Snap Layout arrangement for side-by-side / grid viewing of result sections. */
+  layoutState?: TestSheetLayoutState;
   /** Live in-place verification result for re-running `sourceSql`. */
   verifyResult?: TestSheetVerifyQueryResult;
   isExporting: boolean;
@@ -246,6 +248,14 @@ export interface TestSheetImportSectionPlan {
   /** Maps Salesforce insert statements (0-based within this section's statements) to grid rows for server Id backfill and `@tmp:` resolution. */
   salesforceInsertTargets?: Array<{ localStmtIndex: number; rowKind: "existing" | "new"; rowIndex: number; idColIndex: number; tempRef?: string }>;
   validationError?: string;
+}
+
+export type TestSheetLayoutPreset = "stack" | "split-50-50" | "split-66-33" | "left-1-right-2" | "left-1-right-all" | "grid-2x2";
+
+export interface TestSheetLayoutState {
+  preset: TestSheetLayoutPreset;
+  /** Maps slot index (0-based) to `TestSheetSection.id`. */
+  slots: Record<number, string>;
 }
 
 export interface TestSheetImportPlan {
